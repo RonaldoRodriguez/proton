@@ -6,7 +6,9 @@ import {
     injectU64ToString,
     injectHeapStringConv, injectLocalArena,
     injectReadLine, injectParseInt,
-    injectFileIO,makeFsWriteBytes,
+    injectFileIO,
+    makeFsWriteBytes,
+    injectArgs,      
     type AllocatorRefs,
 } from './wasm-runtime';
 // if (domain === 'f32' || domain === 'f64') {
@@ -90,6 +92,7 @@ export class WasmCodeGen {
         fsExists: string;
         fsWriteBytes: string;   // ← NUEVO
     };
+    getArgs!: string; 
 
     curFn: FunctionIRBuilder | null = null;
     curClass: string | null = null;
@@ -177,6 +180,8 @@ export class WasmCodeGen {
             ['i32', 'i64', 'i32', 'i32'], 'i32');
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'fd_sync',
             'wasi_fd_sync', ['i32'], 'i32');
+        this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'args_sizes_get', 'wasi_args_sizes_get', ['i32', 'i32'], 'i32');
+        this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'args_get',       'wasi_args_get',       ['i32', 'i32'], 'i32');
 
         this.mod.addDataSegment(WasmCodeGen.IOV_SCRATCH, new Array(13).fill(0));
         this.mod.addDataSegment(WasmCodeGen.NL_OFFSET, [0x0A]);
@@ -205,7 +210,14 @@ export class WasmCodeGen {
         const rlRt = injectReadLine(this.mod, this.allocator.malloc, this.allocator.free, 'wasi_fd_read');
         this.readLineFn = rlRt.readLine;
         this.parseIntFn = injectParseInt(this.mod).parseInt;
-
+        this.getArgs = injectArgs(
+            this.mod,
+            this.allocator.malloc,
+            this.allocator.free,
+            'wasi_args_sizes_get',
+            'wasi_args_get',
+        ).getArgs;
+// generateStart() {
         this.fileIO = injectFileIO(
             this.mod,
             this.allocator.malloc,
@@ -217,7 +229,7 @@ export class WasmCodeGen {
             'wasi_fd_seek',
         );
         (this.fileIO as any).fsWriteBytes = makeFsWriteBytes(this.mod, 'wasi_fd_write');
-
+        // this.parseIntFn = injectParseInt(
         this.enumNextAddress = WasmCodeGen.ENUM_BASE;
     }
 // fileIO!:
@@ -1143,19 +1155,38 @@ export class WasmCodeGen {
         const mainRef = this.findMain();
         const clinits: string[] = [];
         for (const [, ci] of this.classInfo) if (ci.clinit) clinits.push(ci.clinit);
-        let mainParamCount = 0, mainRetType: RetWasm = 'i32';
+
+        let mainParamCount = 0;
+        let mainParamTypes: string[] = [];
+        let mainRetType: RetWasm = 'i32';
         for (const [, ci] of this.classInfo) {
             const m = this.findStaticMethod(ci, 'main');
-            if (m) { mainParamCount = m.paramCount; mainRetType = m.retType; break; }
+            if (m) {
+                mainParamCount = m.paramCount;
+                mainParamTypes = m.paramTypes;
+                mainRetType = m.retType;
+                break;
+            }
         }
-        const argvOffset = mainParamCount > 0 ? this.stringPool.add('').offset : 0;
+
         this.mod.addFunction('_start', [], null, (b) => {
             for (const c of clinits) b.callByName(c);
+
+            // arg 0: this (null para static)
             b.i32Const(0);
-            for (let i = 0; i < mainParamCount; i++) b.i32Const(argvOffset);
+
+            // args 1..N: por tipo. string[] → __get_args(); otros → 0
+            for (let i = 0; i < mainParamCount; i++) {
+                if (mainParamTypes[i] === 'string[]') {
+                    b.callByName(this.getArgs);
+                } else {
+                    b.i32Const(0);
+                }
+            }
+
             b.callByName(mainRef);
 
-            // NUEVO: propagar el return de main como exit code
+            // exit code: si main devuelve algo, se pasa a proc_exit
             if (mainRetType !== 'void') {
                 b.callByName('proc_exit');
             } else {

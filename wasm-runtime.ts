@@ -1051,3 +1051,115 @@ export function makeFsWriteBytes(mod: ModuleBuilder, wasiFdWrite: string): strin
         });
         return fnName;
     }
+
+
+// ─────────────────────────────────────────────────────────────
+//  __get_args() -> i32  (puntero a string[] en el heap)
+//  Llama a wasi args_sizes_get + args_get y construye un array
+//  de strings. args[0] es el nombre del programa (como en C).
+//  Cada string es [len:4][bytes:N]; el array es [len:4][ptr:4*N].
+// ─────────────────────────────────────────────────────────────
+export function injectArgs(
+    mod: ModuleBuilder,
+    mallocName: string,
+    freeName: string,
+    argsSizesGetAlias: string,
+    argsGetAlias: string,
+): { getArgs: string } {
+    const GET_ARGS = '__get_args';
+
+    mod.addFunction(GET_ARGS, [], 'i32', (b) => {
+        const argcPtrLoc    = b.addLocal('argc_ptr', 'i32');
+        const bufSizePtrLoc = b.addLocal('buf_size_ptr', 'i32');
+        const argcLoc       = b.addLocal('argc', 'i32');
+        const bufSizeLoc    = b.addLocal('buf_size', 'i32');
+        const argvPtrLoc    = b.addLocal('argv_ptr', 'i32');
+        const bufPtrLoc     = b.addLocal('buf_ptr', 'i32');
+        const resultLoc     = b.addLocal('result', 'i32');
+        const iLoc          = b.addLocal('i', 'i32');
+        const strPtrLoc     = b.addLocal('str_ptr', 'i32');
+        const strLenLoc     = b.addLocal('str_len', 'i32');
+        const strObjLoc     = b.addLocal('str_obj', 'i32');
+        const jLoc          = b.addLocal('j', 'i32');
+
+        // ── 1. args_sizes_get ──
+        b.i32Const(4); b.callByName(mallocName); b.setLocal(argcPtrLoc);
+        b.i32Const(4); b.callByName(mallocName); b.setLocal(bufSizePtrLoc);
+        b.getLocal(argcPtrLoc); b.getLocal(bufSizePtrLoc); b.callByName(argsSizesGetAlias); b.drop();
+        b.getLocal(argcPtrLoc); b.i32Load(0, 2); b.setLocal(argcLoc);
+        b.getLocal(bufSizePtrLoc); b.i32Load(0, 2); b.setLocal(bufSizeLoc);
+
+        // ── 2. Allocate argv y buf ──
+        b.getLocal(argcLoc); b.i32Const(4); b.i32Mul(); b.callByName(mallocName); b.setLocal(argvPtrLoc);
+        b.getLocal(bufSizeLoc); b.callByName(mallocName); b.setLocal(bufPtrLoc);
+
+        // ── 3. args_get ──
+        b.getLocal(argvPtrLoc); b.getLocal(bufPtrLoc); b.callByName(argsGetAlias); b.drop();
+
+        // ── 4. Construir array de strings ──
+        //    [argc:4][str_ptr:4 * argc]
+        b.getLocal(argcLoc); b.i32Const(4); b.i32Mul(); b.i32Const(4); b.i32Add();
+        b.callByName(mallocName); b.setLocal(resultLoc);
+        b.getLocal(resultLoc); b.getLocal(argcLoc); b.i32Store(0, 2);
+
+        // ── 5. Copiar cada arg a su propio [len:4][bytes:N] ──
+        b.i32Const(0); b.setLocal(iLoc);
+        b.block('void', 'args_loop_end');
+        b.loop('void', 'args_loop');
+            b.getLocal(iLoc); b.getLocal(argcLoc); b.i32GeU(); b.brIfTo('args_loop_end');
+
+            // argv[i]
+            b.getLocal(argvPtrLoc); b.getLocal(iLoc); b.i32Const(4); b.i32Mul(); b.i32Add();
+            b.i32Load(0, 2); b.setLocal(strPtrLoc);
+
+            // Longitud (hasta \0)
+            b.i32Const(0); b.setLocal(strLenLoc);
+            b.block('void', 'len_end');
+            b.loop('void', 'len_loop');
+                b.getLocal(strPtrLoc); b.getLocal(strLenLoc); b.i32Add();
+                b.i32Load8U(0, 0); b.i32Eqz(); b.brIfTo('len_end');
+                b.getLocal(strLenLoc); b.i32Const(1); b.i32Add(); b.setLocal(strLenLoc);
+                b.brTo('len_loop');
+            b.end(); b.end();
+
+            // [len:4][bytes:N]
+            b.getLocal(strLenLoc); b.i32Const(4); b.i32Add();
+            b.callByName(mallocName); b.setLocal(strObjLoc);
+            b.getLocal(strObjLoc); b.getLocal(strLenLoc); b.i32Store(0, 2);
+
+            // Copiar bytes
+            b.i32Const(0); b.setLocal(jLoc);
+            b.block('void', 'copy_end');
+            b.loop('void', 'copy_loop');
+                b.getLocal(jLoc); b.getLocal(strLenLoc); b.i32GeU(); b.brIfTo('copy_end');
+                b.getLocal(strObjLoc); b.i32Const(4); b.i32Add(); b.getLocal(jLoc); b.i32Add();
+                b.getLocal(strPtrLoc); b.getLocal(jLoc); b.i32Add(); b.i32Load8U(0, 0);
+                b.i32Store8(0, 0);
+                b.getLocal(jLoc); b.i32Const(1); b.i32Add(); b.setLocal(jLoc);
+                b.brTo('copy_loop');
+            b.end(); b.end();
+
+            // Guardar el puntero al string en el array
+            // (strObjLoc + 4, porque un string es el puntero a los bytes,
+            // con su longitud en ptr-4)
+            b.getLocal(resultLoc); b.i32Const(4); b.i32Add();
+            b.getLocal(iLoc); b.i32Const(4); b.i32Mul(); b.i32Add();
+            b.getLocal(strObjLoc); b.i32Const(4); b.i32Add();
+            b.i32Store(0, 2);
+
+            b.getLocal(iLoc); b.i32Const(1); b.i32Add(); b.setLocal(iLoc);
+            b.brTo('args_loop');
+        b.end(); b.end();
+
+        // ── 6. Liberar temporales ──
+        b.getLocal(argcPtrLoc);    b.callByName(freeName);
+        b.getLocal(bufSizePtrLoc); b.callByName(freeName);
+        b.getLocal(argvPtrLoc);    b.callByName(freeName);
+        b.getLocal(bufPtrLoc);     b.callByName(freeName);
+
+        // ── 7. Devolver pointer al data del array (resultLoc + 4) ──
+        b.getLocal(resultLoc); b.i32Const(4); b.i32Add();
+    });
+
+    return { getArgs: GET_ARGS };
+}
