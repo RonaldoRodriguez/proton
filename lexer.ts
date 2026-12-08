@@ -11,7 +11,7 @@ export function Lexer(input) {
         { kind: 'identifier', regex: /[a-zA-Z_][a-zA-Z0-9_]*/ },
         { kind: 'number', regex: /0[xX][0-9a-fA-F]+/ },
         { kind: 'number', regex: /0[bB][01]+/ },
-        { kind: 'number', regex: /\b\d+(\.\d+)?/ },
+        { kind: 'number', regex: /\b\d+(\.\d+)?([eE][+-]?\d+)?/ },
         // ── operadores ─────────────────────────────────────────────
         // Orden CRÍTICO: los de 2 chars antes que los de 1 char que
         // empiezan igual. `->` antes de `-`; `!=` antes de `!`.

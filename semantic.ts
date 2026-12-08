@@ -1,6 +1,6 @@
 // semantic.ts
 import { SemanticError } from './error.ts';
-
+//fileScope.define('exists',
 const NUMERIC_TYPES = new Set(['int', 'int64', 'float', 'double', 'char', 'uint8', 'uint16', 'uint32', 'uint64']);
 const INTEGER_TYPES = new Set(['int', 'int64', 'char', 'uint8', 'uint16', 'uint32', 'uint64']);
 const BUILTIN_TYPES_NO_VOID = new Set(['int', 'int64', 'string', 'char', 'float', 'double', 'bool', 'uint8', 'uint16', 'uint32', 'uint64']);
@@ -603,6 +603,8 @@ export class SemanticAnalyzer {
         pointerScope.define('write64', method('void',  ['ptr', 'int64']));
         pointerScope.define('offset',  method('ptr',   ['ptr', 'int']));
         pointerScope.define('isNull',  method('bool',  ['ptr']));
+        pointerScope.define('readFloat32',  method('float', ['ptr']));
+        pointerScope.define('writeFloat32', method('void',  ['ptr', 'float']));
         this.globalScope.define('pointer', cls('pointer', pointerScope));
 
         const memoryScope = new Scope(this.globalScope, 'class');
@@ -663,6 +665,7 @@ export class SemanticAnalyzer {
         fileScope.define('writeAll', method('bool',   ['string', 'string']));
         fileScope.define('append',   method('bool',   ['string', 'string']));
         fileScope.define('exists',   method('bool',   ['string']));
+        fileScope.define('writeBytes', method('bool', ['string', 'ptr', 'int']));
         this.globalScope.define('File', cls('File', fileScope));
     }
 

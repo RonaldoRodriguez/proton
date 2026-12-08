@@ -1232,7 +1232,7 @@ export class Parser {
             const t = this.advance();
             const lex = t.lexeme;
             let value: number | bigint;
-            if (lex.includes('.')) {
+            if (lex.includes('.') || lex.includes('e') || lex.includes('E')) {
                 value = parseFloat(lex);
             } else {
                 const bv = BigInt(lex);
@@ -1250,11 +1250,11 @@ export class Parser {
             if (this.check('identifier') && this.peek().lexeme === 'u') {
                 this.advance();
                 isUnsigned = true;
-            } else if (lex.includes('.')
-                       && this.check('identifier')
-                       && (this.peek().lexeme === 'f' || this.peek().lexeme === 'F')) {
-                this.advance();
-                isFloat32 = true;
+            } else if ((lex.includes('.') || lex.includes('e') || lex.includes('E'))
+               && this.check('identifier')
+               && (this.peek().lexeme === 'f' || this.peek().lexeme === 'F')) {
+                    this.advance();
+                    isFloat32 = true;
             }
             return this.at({ kind: 'NumberLiteral', value, isUnsigned, isFloat32 }, t);
         }
@@ -1343,3 +1343,11 @@ export class Parser {
         throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Expresión inesperada: '${tok.lexeme}' (${tok.kind})`);
     }
 }
+
+
+/*
+
+let isUnsigned = false;
+let isFloat32 = false;
+if (this.check('identifier') && this.peek().lexeme === 'u') {
+*/

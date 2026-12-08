@@ -1022,6 +1022,7 @@ export function injectFileIO(
         b.end();
     }, ['path']);
 
+
     return {
         fsOpenRead: FS_OPEN_READ,
         fsOpenWrite: FS_OPEN_WRITE,
@@ -1030,3 +1031,23 @@ export function injectFileIO(
         fsExists: FS_EXISTS,
     };
 }
+    // Simétrico a fsWriteStr pero usando un size explícito en lugar
+    // de leer el length prefix del string. Permite escribir binario.
+export function makeFsWriteBytes(mod: ModuleBuilder, wasiFdWrite: string): string {
+        const fnName = '__fs_write_bytes';
+        mod.addFunction(fnName, ['i32', 'i32', 'i32'], 'i32', (b) => {
+            const fd = 0, ptr = 1, size = 2;
+            // iovec: [base:4][len:4] en IOV_SCRATCH
+            // nwritten: 4 bytes en NWRITTEN_SCRATCH
+            b.i32Const(512);  b.getLocal(ptr);  b.i32Store(0, 2);   // IOV_SCRATCH = 512
+            b.i32Const(512);  b.getLocal(size); b.i32Store(4, 2);
+            b.getLocal(fd);
+            b.i32Const(512);                       // iovs
+            b.i32Const(1);                         // iovs_len
+            b.i32Const(520);                       // NWRITTEN_SCRATCH = 520
+            b.callByName(wasiFdWrite);
+            b.drop();                              // errno
+            b.i32Const(520); b.i32Load(0, 2);      // return nwritten
+        });
+        return fnName;
+    }

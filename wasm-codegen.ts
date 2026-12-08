@@ -6,13 +6,13 @@ import {
     injectU64ToString,
     injectHeapStringConv, injectLocalArena,
     injectReadLine, injectParseInt,
-    injectFileIO,
+    injectFileIO,makeFsWriteBytes,
     type AllocatorRefs,
 } from './wasm-runtime';
-
+// if (domain === 'f32' || domain === 'f64') {
 type RetWasm = 'i32' | 'i64' | 'f32' | 'f64' | 'void';
 type WasmPrim = 'i32' | 'i64' | 'f32' | 'f64';
-
+// generateStart
 interface MethodInfo {
     wasmName: string;
     isStatic: boolean;
@@ -55,6 +55,8 @@ interface ImportedFunc { wasmModule: string; wasmName: string; alias: string; pa
 interface StackAlloc { localIndex: number; type: string; }
 interface CaptureInfo { type: string; offset: number; size: number; align: number; }
 
+// if (t === 'string') {
+// this.fileIO = injectFileIO(
 export class WasmCodeGen {
     mod = new ModuleBuilder();
     classInfo = new Map<string, ClassInfo>();
@@ -86,6 +88,7 @@ export class WasmCodeGen {
         fsReadAll: string;
         fsWriteStr: string;
         fsExists: string;
+        fsWriteBytes: string;   // ← NUEVO
     };
 
     curFn: FunctionIRBuilder | null = null;
@@ -118,7 +121,7 @@ export class WasmCodeGen {
     private staticClosureAddr = new Map<string, number>();
     private nextStaticClosureAddr = 0;
 
-    static readonly MEM_PAGES = 20;
+    static readonly MEM_PAGES = 64;
     static readonly LOCAL_ARENA_START = 0x10000;
     static readonly ENUM_BASE = 0x20000;
     static readonly ENUM_LIMIT = 0x28000;
@@ -126,10 +129,10 @@ export class WasmCodeGen {
     static readonly VTABLE_STRIDE = 256;
     static readonly VTABLE_MAX_CLASSES = 128;
     static readonly VTABLE_LIMIT = WasmCodeGen.VTABLE_BASE + WasmCodeGen.VTABLE_STRIDE * WasmCodeGen.VTABLE_MAX_CLASSES;
-    static readonly HEAP_START = 0x30000;
-    static readonly HEAP_LIMIT = 0x120000;
-    static readonly STATIC_CLOSURE_BASE = 0x120000;
-    static readonly STATIC_CLOSURE_LIMIT = 0x140000;
+    static readonly HEAP_START = 0x30000;              // sin cambio
+    static readonly HEAP_LIMIT = 0x300000;             // 3 MB de heap (antes 983 KB)
+    static readonly STATIC_CLOSURE_BASE = 0x300000;    // justo después del heap
+    static readonly STATIC_CLOSURE_LIMIT = 0x320000;   // 128 KB de closures
 
     static readonly IOV_SCRATCH      = 512;
     static readonly NWRITTEN_SCRATCH = 520;
@@ -147,6 +150,7 @@ export class WasmCodeGen {
         'Unsafe.memory.alloc':    'ptr',  'Unsafe.memory.realloc': 'ptr',
         'Unsafe.memory.free':    'void',  'Unsafe.memory.set':     'void',
         'Unsafe.memory.copy':    'void',  'Unsafe.memory.compare': 'int',
+        'Unsafe.pointer.readFloat32': 'float',
         'System.readLine': 'string', 'System.wasi.readLine': 'string',
         'System.readInt':  'int',    'System.wasi.readInt':  'int',
         'Math.abs': 'double', 'Math.sqrt': 'double',
@@ -157,8 +161,9 @@ export class WasmCodeGen {
         'File.writeAll': 'bool',
         'File.append': 'bool',
         'File.exists': 'bool',
+        'File.writeBytes': 'bool',
     };
-
+// case 'Unsafe.pointer.read32':
     constructor() {
         this.mod.addMemory(WasmCodeGen.MEM_PAGES, 256);
         this.mod.addExport('memory', 'memory', 0);
@@ -170,12 +175,14 @@ export class WasmCodeGen {
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'fd_close', 'wasi_fd_close', ['i32'], 'i32');
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'fd_seek', 'wasi_fd_seek',
             ['i32', 'i64', 'i32', 'i32'], 'i32');
+        this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'fd_sync',
+            'wasi_fd_sync', ['i32'], 'i32');
 
         this.mod.addDataSegment(WasmCodeGen.IOV_SCRATCH, new Array(13).fill(0));
         this.mod.addDataSegment(WasmCodeGen.NL_OFFSET, [0x0A]);
         this.mod.addDataSegment(WasmCodeGen.SPACE_OFFSET, [0x20]);
         this.mod.addDataSegment(WasmCodeGen.INT_BUF_OFFSET, new Array(96).fill(0));
-
+// case 'System.wasi.flush': case 'System.flush':
         this.stringPool = this.mod.getStringPool(1024);
         this.allocator = injectAllocator(this.mod, WasmCodeGen.HEAP_START, WasmCodeGen.HEAP_LIMIT);
         this.strEq = injectStringRuntime(this.mod).strEq;
@@ -209,10 +216,11 @@ export class WasmCodeGen {
             'wasi_fd_close',
             'wasi_fd_seek',
         );
+        (this.fileIO as any).fsWriteBytes = makeFsWriteBytes(this.mod, 'wasi_fd_write');
 
         this.enumNextAddress = WasmCodeGen.ENUM_BASE;
     }
-
+// fileIO!:
     // ─── Sig helpers ───────────────────────────────────────────────
     private methodSig(name: string, paramTypes: string[]): string {
         return `${name}#${paramTypes.length}#${paramTypes.join(',')}`;
@@ -1146,9 +1154,14 @@ export class WasmCodeGen {
             b.i32Const(0);
             for (let i = 0; i < mainParamCount; i++) b.i32Const(argvOffset);
             b.callByName(mainRef);
-            if (mainRetType !== 'void') b.drop();
-            b.i32Const(0);
-            b.callByName('proc_exit');
+
+            // NUEVO: propagar el return de main como exit code
+            if (mainRetType !== 'void') {
+                b.callByName('proc_exit');
+            } else {
+                b.i32Const(0);
+                b.callByName('proc_exit');
+            }
         });
         this.mod.addExport('_start', 'function', '_start');
         this.mod.addExport('main', 'function', mainRef);
@@ -1161,7 +1174,7 @@ export class WasmCodeGen {
         }
         throw new Error('WASM: no se encontró main');
     }
-
+// case 'System.wasi.println': case 'System.println': 
     setupFn(b: FunctionIRBuilder, className: string | null, ret: RetWasm, retTypeName: string) {
         this.curFn = b; this.curClass = className; this.curRetType = ret;
         this.curRetTypeName = retTypeName;
@@ -1227,7 +1240,7 @@ export class WasmCodeGen {
         const ci = this.classInfo.get(this.resolveTypeName(t));
         return ci && ci.isStruct ? ci : null;
     }
-
+// case 'NumberLiteral':
     getExprType(node: any): string | null {
         if (!node) return null;
         switch (node.kind) {
@@ -1308,6 +1321,7 @@ export class WasmCodeGen {
                 return node._targetType || null;
 
             case 'NumberLiteral':
+                if (node.isFloat32) return 'float';   // ← AÑADIR ESTA LÍNEA
                 if (typeof node.value === 'bigint') {
                     if (node.isUnsigned) return 'uint64';
                     if (node.value >= 0n && node.value <= 9223372036854775807n) return 'int64';
@@ -1323,7 +1337,7 @@ export class WasmCodeGen {
                     if (node.value >= 0 && node.value <= 4294967295) return 'uint32';
                     return 'int64';
                 }
-                return node.isFloat32 ? 'float' : 'double';
+                return 'double';
 
             case 'StringLiteral': return 'string';
             case 'BooleanLiteral': return 'bool';
@@ -1684,7 +1698,7 @@ export class WasmCodeGen {
             }
             throw new Error(`println: tipo '${t}' no soportado`);
         };
-
+// case 'File.writeAll':
         switch (path) {
             case 'System.wasi.Import': return this.tryRegisterImport(args);
 
@@ -1694,6 +1708,11 @@ export class WasmCodeGen {
                 this.emitExpr(b, args[0]); b.i32Load16U(0, 1); return true;
             case 'Unsafe.pointer.read32':
                 this.emitExpr(b, args[0]); b.i32Load(0, 2); return true;
+            case 'Unsafe.pointer.readFloat32':
+                this.emitExpr(b, args[0]); b.f32Load(0, 2); return true;
+            case 'Unsafe.pointer.writeFloat32':
+                this.emitExpr(b, args[0]); this.emitExprCoerced(b, args[1], 'float');
+                b.f32Store(0, 2); b.i32Const(0); return true;
             case 'Unsafe.pointer.read64':
                 this.emitExpr(b, args[0]); b.i64Load(0, 3); return true;
             case 'Unsafe.pointer.write8':
@@ -1795,8 +1814,16 @@ export class WasmCodeGen {
                 if (args.length !== 1) throw new Error(`${path} espera 1 argumento`);
                 emitPrintArg(args[0]);
                 b.i32Const(WasmCodeGen.NL_OFFSET); b.i32Const(1); b.callByName(this.wasiWriteBuf);
-                b.i32Const(0); return true;
+
+                // NUEVO
+                b.i32Const(1);
+                b.callByName('wasi_fd_sync');
+                b.drop();
+
+                b.i32Const(0);
+                return true;
             }
+            
             case 'System.wasi.println': case 'System.println': {
                 for (let i = 0; i < args.length; i++) {
                     if (i > 0) { b.i32Const(WasmCodeGen.SPACE_OFFSET); b.i32Const(1); b.callByName(this.wasiWriteBuf); }
@@ -1805,12 +1832,20 @@ export class WasmCodeGen {
                     emitPrintArg(args[i]);
                 }
                 b.i32Const(WasmCodeGen.NL_OFFSET); b.i32Const(1); b.callByName(this.wasiWriteBuf);
+                // NUEVO: sync después de cada println
+                b.i32Const(1);                       // fd 1 = stdout
+                b.callByName('wasi_fd_sync');
+                b.drop();
                 b.i32Const(0); return true;
             }
             case 'System.wasi.exit': case 'System.exit':
                 this.emitExpr(b, args[0]); b.callByName('proc_exit'); b.unreachable(); return true;
             case 'System.wasi.flush': case 'System.flush':
-                b.i32Const(0); return true;
+                b.i32Const(1);                                  // fd 1 = stdout
+                b.callByName('wasi_fd_sync');
+                b.drop();
+                b.i32Const(0);
+                return true;
             case 'System.wasi.readLine': case 'System.readLine':
                 b.callByName(this.readLineFn); return true;
             case 'System.wasi.readInt': case 'System.readInt':
@@ -1878,6 +1913,33 @@ export class WasmCodeGen {
                     b.setLocal(wrLoc);
                     b.getLocal(fdLoc); b.callByName('wasi_fd_close'); b.drop();
                     b.getLocal(wrLoc); b.i32Const(0); b.i32GeS();
+                    b.setLocal(resLoc);
+                b.end();
+                b.getLocal(resLoc);
+                return true;
+            }
+            case 'File.writeBytes': {
+                if (args.length !== 3) throw new Error('File.writeBytes espera 3 argumentos: path, ptr, size');
+                const fdLoc = b.addLocal(`__wb_fd_${this.tmpCounter++}`, 'i32');
+                const resLoc = b.addLocal(`__wb_res_${this.tmpCounter++}`, 'i32');
+                const nLoc  = b.addLocal(`__wb_n_${this.tmpCounter++}`, 'i32');
+                this.emitExpr(b, args[0]);
+                b.i32Const(0);                        // O_TRUNC: crear/truncar
+                b.callByName(this.fileIO.fsOpenWrite);
+                b.setLocal(fdLoc);
+                b.getLocal(fdLoc); b.i32Const(0); b.i32LtS();
+                b.if_('void');
+                    b.i32Const(0); b.setLocal(resLoc);
+                b.else_();
+                    b.getLocal(fdLoc);
+                    this.emitExpr(b, args[1]);
+                    this.emitExpr(b, args[2]);
+                    b.callByName(this.fileIO.fsWriteBytes);
+                    b.setLocal(nLoc);
+                    b.getLocal(fdLoc); b.callByName('wasi_fd_close'); b.drop();
+                    b.getLocal(nLoc);
+                    this.emitExpr(b, args[2]);
+                    b.i32Eq();
                     b.setLocal(resLoc);
                 b.end();
                 b.getLocal(resLoc);
@@ -2134,6 +2196,13 @@ export class WasmCodeGen {
 
             case 'Delete': {
                 const t = this.getExprType(node.target);
+                if (t === 'string') {
+                    this.emitExpr(b, node.target);
+                    b.i32Const(4);
+                    b.i32Sub();
+                    b.callByName(this.allocator.free);
+                    return;
+                }
                 if (t && t.endsWith('[]')) {
                     const elemT = t.slice(0, -2);
                     const ci = this.classInfo.get(elemT);
@@ -2173,22 +2242,27 @@ export class WasmCodeGen {
             }
         }
     }
-
+// case 'Delete':
     emitExpr(b: FunctionIRBuilder, node: any) {
         if (!node) return;
         switch (node.kind) {
             case 'NumberLiteral':
+                if (node.isFloat32) {          // ← AÑADIR ESTAS 3 LÍNEAS
+                    b.f32Const(node.value);    //
+                    return;                    //
+                }                              //
                 if (typeof node.value === 'bigint') {
                     b.i64Const(node.value);
                 } else if (Number.isInteger(node.value)) {
-                    if (node.value >= -2147483648 && node.value <= 4294967295) {
+                    if (node.value >= -2147483648 && node.value <= 2147483647) {
+                        b.i32Const(node.value);
+                    } else if (node.value >= 0 && node.value <= 4294967295) {
                         b.i32Const(node.value | 0);
                     } else {
                         b.i64Const(BigInt(node.value));
                     }
                 } else {
-                    if (node.isFloat32) b.f32Const(node.value);
-                    else b.f64Const(node.value);
+                    b.f64Const(node.value);    // ← simplificar: ya no hay ternario
                 }
                 return;
             case 'BooleanLiteral': b.i32Const(node.value ? 1 : 0); return;
@@ -3127,4 +3201,4 @@ export class WasmCodeGen {
                 throw new Error(`WASM: expresión no soportada '${node.kind}'`);
         }
     }
-}
+}// case 'NumberLiteral':
