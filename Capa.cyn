@@ -1,0 +1,201 @@
+// Capa.cyn — capa densa con forward + backward + momentum (v4)
+include "lib/math.cyn";
+
+enum Activacion {
+    Tanh,
+    Relu,
+    Sigmoid,
+    Linear,
+    Softmax
+}
+
+class Capa {
+    public int neuronas;
+    public int entradas;
+    public Activacion activacion;
+
+    public float[] pesos;
+    public float[] sesgos;
+
+    public float[] v_pesos;
+    public float[] v_sesgos;
+
+    public float[] last_x;
+    public float[] last_z;
+    public float[] last_a;
+
+    public float[] dW;
+    public float[] dB;
+    public float[] dX;
+
+    // NUEVO: acumuladores para promediar sobre el batch
+    public float[] accum_dW;
+    public float[] accum_dB;
+
+    public Capa(int neuronas, int entradas, Activacion activacion) {
+        this.neuronas = neuronas;
+        this.entradas = entradas;
+        this.activacion = activacion;
+
+        int n_pesos = neuronas * entradas;
+        this.pesos    = new float[n_pesos];
+        this.v_pesos  = new float[n_pesos];
+        this.sesgos   = new float[neuronas];
+        this.v_sesgos = new float[neuronas];
+
+        this.last_x = new float[entradas];
+        this.last_z = new float[neuronas];
+        this.last_a = new float[neuronas];
+
+        this.dW = new float[n_pesos];
+        this.dB = new float[neuronas];
+        this.dX = new float[entradas];
+
+        this.accum_dW = new float[n_pesos];
+        this.accum_dB = new float[neuronas];
+    }
+
+    public void fijarPesos(int destino, float[] fila) {
+        if (destino < 0 || destino >= this.neuronas) { System.println("fijarPesos: rango"); return; }
+        int base = destino * this.entradas;
+        int a = 0;
+        while (a < this.entradas) { this.pesos[base + a] = fila[a]; a = a + 1; }
+    }
+
+    public void fijarSesgo(int destino, float valor) {
+        if (destino < 0 || destino >= this.neuronas) { System.println("fijarSesgo: rango"); return; }
+        this.sesgos[destino] = valor;
+    }
+
+    public float[] propagar(float[] entrada) {
+        int a = 0;
+        while (a < this.entradas) { this.last_x[a] = entrada[a]; a = a + 1; }
+
+        int b = 0;
+        while (b < this.neuronas) {
+            float z = this.sesgos[b];
+            int base = b * this.entradas;
+            a = 0;
+            while (a < this.entradas) { z = z + entrada[a] * this.pesos[base + a]; a = a + 1; }
+            this.last_z[b] = z;
+            b = b + 1;
+        }
+
+        if (this.activacion == Activacion.Softmax) {
+            b = 0;
+            while (b < this.neuronas) { this.last_a[b] = this.last_z[b]; b = b + 1; }
+            FloatMath.softmax_inplace(this.last_a, this.neuronas);
+        } else if (this.activacion == Activacion.Tanh) {
+            b = 0;
+            while (b < this.neuronas) { this.last_a[b] = FloatMath.tanh(this.last_z[b]); b = b + 1; }
+        } else if (this.activacion == Activacion.Relu) {
+            b = 0;
+            while (b < this.neuronas) { this.last_a[b] = FloatMath.relu(this.last_z[b]); b = b + 1; }
+        } else if (this.activacion == Activacion.Sigmoid) {
+            b = 0;
+            while (b < this.neuronas) { this.last_a[b] = FloatMath.sigmoid(this.last_z[b]); b = b + 1; }
+        } else {
+            b = 0;
+            while (b < this.neuronas) { this.last_a[b] = this.last_z[b]; b = b + 1; }
+        }
+        return this.last_a;
+    }
+
+    public float[] retropropagar(float[] gradA, bool directo) {
+        int b = 0;
+        if (directo) {
+            while (b < this.neuronas) { this.dB[b] = gradA[b]; b = b + 1; }
+        } else if (this.activacion == Activacion.Tanh) {
+            b = 0;
+            while (b < this.neuronas) { float av = this.last_a[b]; this.dB[b] = gradA[b] * (1.0f - av * av); b = b + 1; }
+        } else if (this.activacion == Activacion.Relu) {
+            b = 0;
+            while (b < this.neuronas) {
+                if (this.last_z[b] > 0.0f) { this.dB[b] = gradA[b]; } else { this.dB[b] = 0.0f; }
+                b = b + 1;
+            }
+        } else if (this.activacion == Activacion.Sigmoid) {
+            b = 0;
+            while (b < this.neuronas) { float av = this.last_a[b]; this.dB[b] = gradA[b] * av * (1.0f - av); b = b + 1; }
+        } else {
+            b = 0;
+            while (b < this.neuronas) { this.dB[b] = gradA[b]; b = b + 1; }
+        }
+
+        b = 0;
+        while (b < this.neuronas) {
+            float dzb = this.dB[b];
+            int base = b * this.entradas;
+            int a = 0;
+            while (a < this.entradas) { this.dW[base + a] = dzb * this.last_x[a]; a = a + 1; }
+            b = b + 1;
+        }
+
+        int a2 = 0;
+        while (a2 < this.entradas) { this.dX[a2] = 0.0f; a2 = a2 + 1; }
+        b = 0;
+        while (b < this.neuronas) {
+            float dzb = this.dB[b];
+            int base = b * this.entradas;
+            a2 = 0;
+            while (a2 < this.entradas) { this.dX[a2] = this.dX[a2] + this.pesos[base + a2] * dzb; a2 = a2 + 1; }
+            b = b + 1;
+        }
+        return this.dX;
+    }
+
+    public void aplicarGradientes(float[] dW, float[] dB, float lr, float momentum) {
+        int b = 0;
+        while (b < this.neuronas) {
+            int base = b * this.entradas;
+            int a = 0;
+            while (a < this.entradas) {
+                int i = base + a;
+                this.v_pesos[i] = momentum * this.v_pesos[i] + lr * dW[i];
+                this.pesos[i] = this.pesos[i] - this.v_pesos[i];
+                a = a + 1;
+            }
+            this.v_sesgos[b] = momentum * this.v_sesgos[b] + lr * dB[b];
+            this.sesgos[b] = this.sesgos[b] - this.v_sesgos[b];
+            b = b + 1;
+        }
+    }
+
+    // ── NUEVO: gestión de acumuladores para minibatch ──
+    public void zero_accum() {
+        int nw = this.neuronas * this.entradas;
+        int i = 0;
+        while (i < nw) { this.accum_dW[i] = 0.0f; i = i + 1; }
+        i = 0;
+        while (i < this.neuronas) { this.accum_dB[i] = 0.0f; i = i + 1; }
+    }
+
+    public void add_to_accum() {
+        int nw = this.neuronas * this.entradas;
+        int i = 0;
+        while (i < nw) { this.accum_dW[i] = this.accum_dW[i] + this.dW[i]; i = i + 1; }
+        i = 0;
+        while (i < this.neuronas) { this.accum_dB[i] = this.accum_dB[i] + this.dB[i]; i = i + 1; }
+    }
+
+    public void apply_accum(float lr, float momentum, int batch_size) {
+        float f_batch = batch_size * 1.0f;
+        float inv = 1.0f / f_batch;
+        int b = 0;
+        while (b < this.neuronas) {
+            int base = b * this.entradas;
+            int a = 0;
+            while (a < this.entradas) {
+                int i = base + a;
+                float g = this.accum_dW[i] * inv;
+                this.v_pesos[i] = momentum * this.v_pesos[i] + lr * g;
+                this.pesos[i] = this.pesos[i] - this.v_pesos[i];
+                a = a + 1;
+            }
+            float gb = this.accum_dB[b] * inv;
+            this.v_sesgos[b] = momentum * this.v_sesgos[b] + lr * gb;
+            this.sesgos[b] = this.sesgos[b] - this.v_sesgos[b];
+            b = b + 1;
+        }
+    }
+}

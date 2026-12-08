@@ -1,0 +1,68 @@
+// predecir.cyn — CLI de inferencia con paths fijos
+include "lib/math.cyn";
+include "Capa.cyn";
+include "Red.cyn";
+include "Modelo.cyn";
+
+class Predecir {
+    static int main(string[] args) {
+        if (args.length != 3) {   // ← args[0] es "predecir.wasm"
+            System.println("Uso: predecir <modelo> <input>");
+            System.println("  Recibidos: " + args.length + " argumentos");
+            System.flush();
+            return 1;
+        }
+        string modeloPath = args[1];
+        string inputPath  = args[2];
+        System.println("leyendo", modeloPath);
+        System.println("=== predecir.wasm ===");
+
+        // ── 1. Cargar modelo ──
+        Red red = Modelo.cargar(modeloPath);
+        if (red == null) {
+            System.println("Error: no se pudo cargar modelo.mlp");
+            System.flush();
+            return 2;
+        }
+        System.println("Modelo cargado: " + red.num_capas + " capas, entrada="
+                        + red.entrada_dim + ", salida=" + red.salida_dim);
+
+        // ── 2. Cargar input ──
+        string bytes = File.readAll(inputPath);
+        if (bytes.length != 1600) {
+            System.println("Error: input.bin debe ser 1600 bytes, es " + bytes.length);
+            System.flush();
+            return 3;
+        }
+
+        // ── 3. Bytes → float[1600] ──
+        ptr buf = bytes as ptr;
+        float[] input = new float[1600];
+        int i = 0;
+        while (i < 1600) {
+            int b = Unsafe.pointer.read8(Unsafe.pointer.offset(buf, i));
+            input[i] = (b as float) / 255.0f;
+            i = i + 1;
+        }
+
+        // ── 4. Predecir ──
+        float[] probs = red.predecirProba(input);
+        int pred = FloatMath.argmax(probs, red.salida_dim);
+        float conf = probs[pred];
+
+        // ── 5. Output ──
+        System.println("");
+        System.println("Prediccion: " + pred);
+        System.println("Confianza:  " + conf);
+        System.println("");
+        System.println("Probabilidades por clase:");
+        i = 0;
+        while (i < red.salida_dim) {
+            System.println("  " + i + ": " + probs[i]);
+            i = i + 1;
+        }
+
+        System.flush();
+        return 0;
+    }
+}

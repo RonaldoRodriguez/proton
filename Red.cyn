@@ -1,0 +1,66 @@
+// Red.cyn — composición de capas con forward + backward
+include "Capa.cyn";
+
+class Red {
+    public Capa[] capas;
+    public int num_capas;
+    public int entrada_dim;
+    public int salida_dim;
+
+    public Red(Capa[] capas, int num_capas) {
+        this.capas = capas;
+        this.num_capas = num_capas;
+
+        if (num_capas <= 0) {
+            System.println("Red: num_capas debe ser > 0");
+            return;
+        }
+
+        this.entrada_dim = capas[0].entradas;
+        this.salida_dim  = capas[num_capas - 1].neuronas;
+
+        // Validar compatibilidad de dimensiones
+        int i = 1;
+        while (i < num_capas) {
+            if (capas[i].entradas != capas[i - 1].neuronas) {
+                System.println("Red: dimensiones incompatibles en capa " + i);
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    // Devuelve una referencia al buffer interno de la última capa.
+    // Se sobrescribe en el siguiente forward().
+    public float[] forward(float[] x) {
+        if (x.length != this.entrada_dim) {
+            System.println("Red.forward: dimensión de entrada incorrecta");
+        }
+        float[] a = x;
+        int i = 0;
+        while (i < this.num_capas) {
+            a = this.capas[i].propagar(a);
+            i = i + 1;
+        }
+        return a;
+    }
+
+    // Backward encadenado. directo=true solo si la última capa es Softmax
+    // y gradSalida ya es dL/dz (softmax + cross-entropy acoplados).
+    public void backward(float[] gradSalida, bool directo) {
+        float[] gradActual = gradSalida;
+        int i = this.num_capas - 1;
+        while (i >= 0) {
+            bool directo_actual = directo && (i == this.num_capas - 1);
+            gradActual = this.capas[i].retropropagar(gradActual, directo_actual);
+            i = i - 1;
+        }
+    }
+
+    public float[] predecirProba(float[] x) { return this.forward(x); }
+
+    public int predecir(float[] x) {
+        float[] probs = this.forward(x);
+        return FloatMath.argmax(probs, this.salida_dim);
+    }
+}

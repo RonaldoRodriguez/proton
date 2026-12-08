@@ -1,0 +1,239 @@
+// Modelo.cyn — serialización binaria de Red con checksum FNV-1a
+include "lib/math.cyn";
+include "Capa.cyn";
+include "Red.cyn";
+
+class Modelo {
+    // Header (16 bytes):
+    //   [0..3]   magic "MLP\0"
+    //   [4..7]   version = 1
+    //   [8..11]  payload_len (bytes del payload)
+    //   [12..15] checksum FNV-1a del payload
+    //
+    // Payload:
+    //   [num_capas:4]
+    //   por capa:
+    //     [neuronas:4][entradas:4][activacion:1]
+    //     [pesos: n*e*4] (f32 LE, row-major)
+    //     [sesgos: n*4]  (f32 LE)
+    private static int HEADER_SIZE = 16;
+    private static int MAGIC_M = 77;
+    private static int MAGIC_L = 76;
+    private static int MAGIC_P = 80;
+    private static int MAGIC_0 = 0;
+
+    private static int actCode(Activacion a) {
+        if (a == Activacion.Tanh)    return 0;
+        if (a == Activacion.Relu)    return 1;
+        if (a == Activacion.Sigmoid) return 2;
+        if (a == Activacion.Linear)  return 3;
+        if (a == Activacion.Softmax) return 4;
+        return 1;
+    }
+
+    private static int actFromCode(int code) {
+        if (code == 0) return 0;   // Tanh
+        if (code == 1) return 1;   // Relu
+        if (code == 2) return 2;   // Sigmoid
+        if (code == 3) return 3;   // Linear
+        if (code == 4) return 4;   // Softmax
+        return 1;
+    }
+
+    private static Activacion activacionDeCodigo(int code) {
+        int c = Modelo.actFromCode(code);
+        if (c == 0) return Activacion.Tanh;
+        if (c == 1) return Activacion.Relu;
+        if (c == 2) return Activacion.Sigmoid;
+        if (c == 3) return Activacion.Linear;
+        return Activacion.Softmax;
+    }
+
+    // ── FNV-1a sobre bytes [start, end) ──
+    // offset_basis = 2166136261 (como i32 con signo: -2128831035)
+    // prime = 16777619
+    private static int fnv1a(ptr base, int start, int end) {
+        int hash = 0 - 2128831035;
+        int i = start;
+        while (i < end) {
+            int b = Unsafe.pointer.read8(Unsafe.pointer.offset(base, i));
+            hash = hash ^ b;
+            hash = hash * 16777619;
+            i = i + 1;
+        }
+        return hash;
+    }
+
+    // ── Guardar ──
+    public static bool guardar(Red red, string path) {
+        // 1. Tamaño del payload
+        int payloadSize = 4;   // num_capas
+        int i = 0;
+        while (i < red.num_capas) {
+            Capa c = red.capas[i];
+            payloadSize = payloadSize + 4 + 4 + 1;
+            payloadSize = payloadSize + c.neuronas * c.entradas * 4;
+            payloadSize = payloadSize + c.neuronas * 4;
+            i = i + 1;
+        }
+
+        int totalSize = Modelo.HEADER_SIZE + payloadSize;
+
+        // 2. Buffer
+        ptr buf = Unsafe.memory.alloc(totalSize);
+        if (Unsafe.pointer.isNull(buf)) {
+            System.println("Modelo.guardar: alloc de " + totalSize + " bytes fallo");
+            return false;
+        }
+
+        // 3. Magic "MLP\0"
+        Unsafe.pointer.write8(Unsafe.pointer.offset(buf, 0), Modelo.MAGIC_M);
+        Unsafe.pointer.write8(Unsafe.pointer.offset(buf, 1), Modelo.MAGIC_L);
+        Unsafe.pointer.write8(Unsafe.pointer.offset(buf, 2), Modelo.MAGIC_P);
+        Unsafe.pointer.write8(Unsafe.pointer.offset(buf, 3), Modelo.MAGIC_0);
+
+        // 4. version = 1
+        Unsafe.pointer.write32(Unsafe.pointer.offset(buf, 4), 1);
+
+        // 5. payload_len
+        Unsafe.pointer.write32(Unsafe.pointer.offset(buf, 8), payloadSize);
+
+        // 6. Payload
+        int pos = Modelo.HEADER_SIZE;
+        Unsafe.pointer.write32(Unsafe.pointer.offset(buf, pos), red.num_capas);
+        pos = pos + 4;
+
+        i = 0;
+        while (i < red.num_capas) {
+            Capa c = red.capas[i];
+            Unsafe.pointer.write32(Unsafe.pointer.offset(buf, pos), c.neuronas); pos = pos + 4;
+            Unsafe.pointer.write32(Unsafe.pointer.offset(buf, pos), c.entradas); pos = pos + 4;
+            Unsafe.pointer.write8(Unsafe.pointer.offset(buf, pos), Modelo.actCode(c.activacion));
+            pos = pos + 1;
+
+            int b = 0;
+            while (b < c.neuronas) {
+                int a = 0;
+                while (a < c.entradas) {
+                    float w = c.pesos[b * c.entradas + a];
+                    Unsafe.pointer.writeFloat32(Unsafe.pointer.offset(buf, pos), w);
+                    pos = pos + 4;
+                    a = a + 1;
+                }
+                b = b + 1;
+            }
+
+            b = 0;
+            while (b < c.neuronas) {
+                float bias = c.sesgos[b];
+                Unsafe.pointer.writeFloat32(Unsafe.pointer.offset(buf, pos), bias);
+                pos = pos + 4;
+                b = b + 1;
+            }
+
+            i = i + 1;
+        }
+
+        // 7. Checksum del payload
+        int csum = Modelo.fnv1a(buf, Modelo.HEADER_SIZE, totalSize);
+        Unsafe.pointer.write32(Unsafe.pointer.offset(buf, 12), csum);
+
+        // 8. Escribir
+        bool ok = File.writeBytes(path, buf, totalSize);
+
+        // 9. Liberar
+        Unsafe.memory.free(buf);
+
+        return ok;
+    }
+
+    // ── Cargar ──
+    public static Red cargar(string path) {
+        string bytes = File.readAll(path);
+        if (bytes.length == 0) {
+            System.println("Modelo.cargar: archivo vacio o inexistente: " + path);
+            return null;
+        }
+        if (bytes.length < Modelo.HEADER_SIZE) {
+            System.println("Modelo.cargar: archivo demasiado pequeno (" + bytes.length + " bytes)");
+            return null;
+        }
+
+        ptr buf = bytes as ptr;
+
+        // Magic
+        int m0 = Unsafe.pointer.read8(Unsafe.pointer.offset(buf, 0));
+        int m1 = Unsafe.pointer.read8(Unsafe.pointer.offset(buf, 1));
+        int m2 = Unsafe.pointer.read8(Unsafe.pointer.offset(buf, 2));
+        int m3 = Unsafe.pointer.read8(Unsafe.pointer.offset(buf, 3));
+        if (m0 != Modelo.MAGIC_M || m1 != Modelo.MAGIC_L ||
+            m2 != Modelo.MAGIC_P || m3 != Modelo.MAGIC_0) {
+            System.println("Modelo.cargar: magic invalido (no es MLP)");
+            return null;
+        }
+
+        int version = Unsafe.pointer.read32(Unsafe.pointer.offset(buf, 4));
+        if (version != 1) {
+            System.println("Modelo.cargar: version no soportada: " + version);
+            return null;
+        }
+
+        int payloadLen = Unsafe.pointer.read32(Unsafe.pointer.offset(buf, 8));
+        int totalExpected = Modelo.HEADER_SIZE + payloadLen;
+        if (bytes.length != totalExpected) {
+            System.println("Modelo.cargar: tamano inconsistente (header=" + totalExpected
+                            + ", archivo=" + bytes.length + ")");
+            return null;
+        }
+
+        int csumStored = Unsafe.pointer.read32(Unsafe.pointer.offset(buf, 12));
+        int csumActual = Modelo.fnv1a(buf, Modelo.HEADER_SIZE, totalExpected);
+        if (csumStored != csumActual) {
+            System.println("Modelo.cargar: checksum incorrecto (archivo corrupto)");
+            return null;
+        }
+
+        int pos = Modelo.HEADER_SIZE;
+        int numCapas = Unsafe.pointer.read32(Unsafe.pointer.offset(buf, pos));
+        pos = pos + 4;
+        if (numCapas <= 0 || numCapas > 100) {
+            System.println("Modelo.cargar: num_capas invalido: " + numCapas);
+            return null;
+        }
+
+        Capa[] capas = new Capa[numCapas];
+        int i = 0;
+        while (i < numCapas) {
+            int neuronas = Unsafe.pointer.read32(Unsafe.pointer.offset(buf, pos)); pos = pos + 4;
+            int entradas = Unsafe.pointer.read32(Unsafe.pointer.offset(buf, pos)); pos = pos + 4;
+            int actCode  = Unsafe.pointer.read8(Unsafe.pointer.offset(buf, pos)); pos = pos + 1;
+
+            Capa c = new Capa(neuronas, entradas, Modelo.activacionDeCodigo(actCode));
+
+            int b = 0;
+            while (b < neuronas) {
+                int a = 0;
+                while (a < entradas) {
+                    float w = Unsafe.pointer.readFloat32(Unsafe.pointer.offset(buf, pos));
+                    pos = pos + 4;
+                    c.pesos[b * entradas + a] = w;
+                    a = a + 1;
+                }
+                b = b + 1;
+            }
+
+            b = 0;
+            while (b < neuronas) {
+                float bias = Unsafe.pointer.readFloat32(Unsafe.pointer.offset(buf, pos));
+                pos = pos + 4;
+                c.sesgos[b] = bias;
+                b = b + 1;
+            }
+
+            capas[i] = c;
+            i = i + 1;
+        }
+
+        return new Red(capas, numCapas);
+    }
+}
