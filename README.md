@@ -401,6 +401,9 @@ código mínimo reproducible.
 - **Arena se resetea por función**, no por scope de bloque. Una variable
   declarada dentro de un `if` no libera su espacio hasta que retorna la
   función.
+- **Interfaces**: soportan métodos abstractos y polimorfismo básico, pero
+  solo una interface por clase (no hay `implements` múltiple) y no
+  heredan entre sí. Los métodos implementados deben marcarse `public override`.
 
 ## Qué se puede construir hoy
 
