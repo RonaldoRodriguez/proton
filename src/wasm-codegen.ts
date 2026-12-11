@@ -166,7 +166,7 @@ export class WasmCodeGen {
         'File.writeBytes': 'bool',
     };
     private arenaLimit: number;
-
+// if (ci.isPolymorphic) {
     constructor(opts: { arenaLimit?: number } = {}) {
         this.arenaLimit = opts.arenaLimit ?? WasmCodeGen.ENUM_BASE;
 
@@ -835,16 +835,24 @@ export class WasmCodeGen {
         let tagOffset = -1;
         let fieldStartOffset = baseOffset;
         if (ci.isPolymorphic) {
-            if (baseIsPoly) {
+            if (baseIsPoly && !baseCi!.isInterface) {
+                // herencia de clase: comparte tagOffset con la base, pero necesita typeTag único
                 tagOffset = baseCi!.tagOffset;
                 fieldStartOffset = baseOffset;
+                if (ci.typeTag === -1) {
+                    ci.typeTag = this.nextTypeTag++;
+                    if (this.nextTypeTag > WasmCodeGen.VTABLE_MAX_CLASSES) {
+                        throw new Error(`WASM: demasiadas clases polimórficas`);
+                    }
+                }
             } else {
+                // sin base, o base interface: typeTag y tagOffset propios
                 tagOffset = (baseOffset + 3) & ~3;
                 fieldStartOffset = tagOffset + 4;
                 if (ci.typeTag === -1) {
                     ci.typeTag = this.nextTypeTag++;
                     if (this.nextTypeTag > WasmCodeGen.VTABLE_MAX_CLASSES) {
-                        throw new Error(`WASM: demasiadas clases polimórficas (máx ${WasmCodeGen.VTABLE_MAX_CLASSES})`);
+                        throw new Error(`WASM: demasiadas clases polimórficas`);
                     }
                 }
             }
