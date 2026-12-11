@@ -255,7 +255,7 @@ class Main {
     static void main() {
         File.writeAll("saludo.txt", "Hola desde Amulet");
         string contenido = File.readAll("saludo.txt");
-        System.println(contenido);        // Hola desde Amulet
+        System.println(contenido);        // Hola desde Proton
         System.println(Math.sqrt(16.0));  // 4
         System.println(Math.max(3.0, 7.0)); // 7
     }
@@ -319,6 +319,64 @@ bun run proton/src/main.ts programa.cyn -o programa.wasm --arena-limit=1048576
 
 > ⚠️ **Advertencia**: subir `--arena-limit` por encima de `ENUM_BASE` (0x20000) hace que el arena pise la **tabla de enums**, las **vtables** y el **heap**. Solo es seguro si el programa **no usa enums, ni métodos `virtual`, ni `new`**. El compilador te avisará con un warning. Soporte para layouts dinámicos está planificado.
 
+
+### 13. Interfaces
+
+```csharp
+interface IAnimal {
+    string sonido();
+}
+
+class Perro : IAnimal {
+    public Perro() {}
+    public override string sonido() { return "Guau"; }
+}
+
+class Gato : IAnimal {
+    public Gato() {}
+    public override string sonido() { return "Miau"; }
+}
+
+class Main {
+    static void presentar(IAnimal a) {
+        System.println(a.sonido());
+    }
+    static void main() {
+        IAnimal x = new Perro();
+        IAnimal y = new Gato();
+        presentar(x);
+        presentar(y);
+    }
+}
+```
+### 14. Otro demo de Interfaces
+
+```csharp
+interface IFigura {
+    double area();
+}
+
+class Circulo : IFigura {
+    double r;
+    public Circulo(double r) { this.r = r; }
+    public override double area() { return 3.14159 * this.r * this.r; }
+}
+
+class Cuadrado : IFigura {
+    double lado;
+    public Cuadrado(double lado) { this.lado = lado; }
+    public override double area() { return this.lado * this.lado; }
+}
+
+class Main {
+    static void main() {
+        IFigura c = new Circulo(2.0);
+        IFigura q = new Cuadrado(3.0);
+        System.println(c.area());   // 12.56636
+        System.println(q.area());   // 9
+    }
+}
+```
 ---
 
 ## Estado del proyecto
@@ -368,4 +426,4 @@ Incluye:
 - Código `.cyn` mínimo que reproduce el problema.
 - Comando exacto de compilación.
 - Salida de `wasmtime run`.
-- Versión de proton (`git rev-parse HEAD`).
+- Versión de Proton (`git rev-parse HEAD`).
