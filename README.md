@@ -18,7 +18,7 @@ Para el caso de Deno, `--allow-read=.`, puede ser reemplazado por `deno run --sl
 
 ---
 
-## Demos para el README
+## Demos
 
 ### 1. Hola, mundo
 
