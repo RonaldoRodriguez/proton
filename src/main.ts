@@ -6,7 +6,6 @@ import { Parser } from './parser';
 import { SemanticAnalyzer } from './semantic';
 import { WasmCodeGen } from './wasm-codegen';
 
-// Detectar entorno e igualar el comportamiento de los argumentos de CLI
 const isDeno = typeof (globalThis as any).Deno !== 'undefined';
 const rawArgs = isDeno ? (globalThis as any).Deno.args : process.argv.slice(2);
 
@@ -16,6 +15,35 @@ let outputFile = 'out.wasm';
 const oIndex = rawArgs.indexOf('-o') !== -1 ? rawArgs.indexOf('-o') : rawArgs.indexOf('--output');
 if (oIndex !== -1 && oIndex + 1 < rawArgs.length) {
     outputFile = rawArgs[oIndex + 1];
+}
+
+// ── NUEVO: --arena-limit=N ─────────────────────────────────────
+let arenaLimit: number | undefined = undefined;
+for (const arg of rawArgs) {
+    if (arg.startsWith('--arena-limit=')) {
+        const raw = arg.slice('--arena-limit='.length);
+        const n = parseInt(raw, 10);
+        if (!Number.isFinite(n)) {
+            console.error(`Error: --arena-limit='${raw}' no es un número válido.`);
+            process.exit(1);
+        }
+        arenaLimit = n;
+    }
+}
+
+if (arenaLimit !== undefined) {
+    if (arenaLimit <= WasmCodeGen.LOCAL_ARENA_START) {
+        console.error(`Error: --arena-limit debe ser > LOCAL_ARENA_START (${WasmCodeGen.LOCAL_ARENA_START}).`);
+        process.exit(1);
+    }
+    if (arenaLimit > WasmCodeGen.ENUM_BASE) {
+        console.warn(
+            `[warning] --arena-limit=${arenaLimit} > ENUM_BASE (${WasmCodeGen.ENUM_BASE}): ` +
+            `el arena pisará la tabla de enums, las vtables y el heap. ` +
+            `Los enums, métodos 'virtual' y 'new' devolverán basura o crashearán. ` +
+            `Úsalo solo en programas sin enums, sin polimorfismo y sin heap.`,
+        );
+    }
 }
 
 const positionalArgs: string[] = [];
@@ -31,10 +59,11 @@ for (let i = 0; i < rawArgs.length; i++) {
 }
 
 if (positionalArgs.length < 1) {
-    console.error('Uso: [bun|node|deno] main.ts <archivo> [-o | --output <salida>] [--ast]');
+    console.error('Uso: [bun|node|deno] main.ts <archivo> [-o | --output <salida>] [--ast] [--arena-limit=N]');
     console.error('');
     console.error('  Por defecto: compila el .cyn a .wasm.');
-    console.error('  --ast  : imprime el AST en JSON en lugar de compilar.');
+    console.error('  --ast             : imprime el AST en JSON en lugar de compilar.');
+    console.error('  --arena-limit=N   : tamaño máximo del arena local (default = HEAP_START).');
     console.error('');
     console.error('  Para ejecutar el .wasm, usa un runtime WASI externo:');
     console.error('    wasmtime run <salida.wasm> [args...]');
@@ -119,12 +148,16 @@ try {
         process.exit(0);
     }
 
-    const cg = new WasmCodeGen();
+    // NUEVO: pasar arenaLimit al codegen
+    const cg = new WasmCodeGen({ arenaLimit });
     const specializations = semantic.getSpecializedNodes();
     const wasmBytes = cg.compile(ast, specializations);
-
+// if (arenaLimit !== undefined) {
     await writeFile(outputFile, wasmBytes);
     console.log(`✓ Compilado: ${outputFile} (${wasmBytes.length} bytes)`);
+    if (arenaLimit !== undefined) {
+        console.log(`  Arena limit:     ${arenaLimit} bytes (0x${arenaLimit.toString(16)})`);
+    }
     console.log(`  Ejecutar:        wasmtime run ${outputFile}`);
     console.log(`  Con aislamiento: wasmtime run --dir=<dir>::readonly ${outputFile}`);
 

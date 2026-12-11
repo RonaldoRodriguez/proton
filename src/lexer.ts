@@ -9,9 +9,9 @@ export function Lexer(input) {
         { kind: 'null', regex: /\bnull\b/ },
         { kind: 'keyword', regex: /\b(string|char|int|int64|uint8|uint16|uint32|uint64|float|double|bool|auto|void|ptr|return|if|else|while|for|switch|case|default|break|continue|class|struct|enum|interface|abstract|namespace|public|private|protected|const|static|delete|new|this|super|virtual|override|using|final|sealed|fn|as|include|from|import)\b/ },
         { kind: 'identifier', regex: /[a-zA-Z_][a-zA-Z0-9_]*/ },
-        { kind: 'number', regex: /0[xX][0-9a-fA-F]+/ },
-        { kind: 'number', regex: /0[bB][01]+/ },
-        { kind: 'number', regex: /\b\d+(\.\d+)?([eE][+-]?\d+)?/ },
+        { kind: 'number', regex: /0[xX][0-9a-fA-F_]+/ },
+        { kind: 'number', regex: /0[bB][01_]+/ },
+        { kind: 'number', regex: /\b\d[\d_]*(\.\d[\d_]*)?([eE][+-]?\d+)?/ },
         // ── operadores ─────────────────────────────────────────────
         // Orden CRÍTICO: los de 2 chars antes que los de 1 char que
         // empiezan igual. `->` antes de `-`; `!=` antes de `!`.

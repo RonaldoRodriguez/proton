@@ -10,7 +10,7 @@ const COMPOUND_OPS: Record<string, string> = {
 
 const STMT_STARTERS = ['if', 'while', 'for', 'switch', 'return', 'break', 'continue', 'delete'];
 const CLASS_MODIFIERS = ['public', 'private', 'protected', 'static', 'virtual', 'override'];
-
+// if (this.match('lbraken', '{')) {
 function decodeStringEscapes(raw: string): string {
     let out = '';
     let i = 0;
@@ -1150,21 +1150,23 @@ export class Parser {
     parsePrimary(): any {
         const start = this.peek();
 
-        // struct literal `{ campo: expr, ... }`
         if (this.match('lbraken', '{')) {
-            const fields: { name: string; value: any }[] = [];
-            if (!this.check('rbraken')) {
-                do {
-                    const nameTok = this.consume('identifier', undefined, 'Se esperaba nombre del campo del struct literal');
-                    this.consume('operator', ':', "Se esperaba ':' después del nombre del campo");
-                    const value = this.parseExpression();
-                    fields.push({ name: nameTok.lexeme, value });
-                } while (this.match('comma'));
-            }
-            this.consume('rbraken', '}', "Se esperaba '}' al cerrar el struct literal");
-            return this.at({ kind: 'StructLiteral', fields }, start);
-        }
-
+    const fields: { name: string; value: any }[] = [];
+    if (!this.check('rbraken')) {
+        do {
+            if (this.check('rbraken')) break;                // tolera coma final
+            const nameTok = this.consume('identifier', undefined,
+                'Se esperaba nombre del campo del struct literal');
+            this.consume('operator', '=', 
+                "Se esperaba '=' después del nombre del campo");
+            const value = this.parseExpression();
+            fields.push({ name: nameTok.lexeme, value });
+        } while (this.match('comma'));
+    }
+    this.consume('rbraken', '}', "Se esperaba '}' al cerrar el struct literal");
+    return this.at({ kind: 'StructLiteral', fields }, start);
+}
+// if (this.check('number')) {
         if (this.match('keyword', 'this')) return this.at({ kind: 'ThisExpr' }, start);
 
         if (this.match('keyword', 'super')) {
@@ -1230,7 +1232,7 @@ export class Parser {
 
         if (this.check('number')) {
             const t = this.advance();
-            const lex = t.lexeme;
+            const lex = t.lexeme.replace(/_/g, '');   // ← limpiar '_' antes de parsear
             let value: number | bigint;
             if (lex.includes('.') || lex.includes('e') || lex.includes('E')) {
                 value = parseFloat(lex);

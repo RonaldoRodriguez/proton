@@ -11,7 +11,7 @@ import {
     injectArgs,      
     type AllocatorRefs,
 } from './wasm-runtime';
-// if (domain === 'f32' || domain === 'f64') {
+// for (const f of node.value.fields) {
 type RetWasm = 'i32' | 'i64' | 'f32' | 'f64' | 'void';
 type WasmPrim = 'i32' | 'i64' | 'f32' | 'f64';
 // generateStart
@@ -57,8 +57,7 @@ interface ImportedFunc { wasmModule: string; wasmName: string; alias: string; pa
 interface StackAlloc { localIndex: number; type: string; }
 interface CaptureInfo { type: string; offset: number; size: number; align: number; }
 
-// if (t === 'string') {
-// this.fileIO = injectFileIO(
+// 
 export class WasmCodeGen {
     mod = new ModuleBuilder();
     classInfo = new Map<string, ClassInfo>();
@@ -166,8 +165,11 @@ export class WasmCodeGen {
         'File.exists': 'bool',
         'File.writeBytes': 'bool',
     };
-// case 'Unsafe.pointer.read32':
-    constructor() {
+    private arenaLimit: number;
+
+    constructor(opts: { arenaLimit?: number } = {}) {
+        this.arenaLimit = opts.arenaLimit ?? WasmCodeGen.ENUM_BASE;
+
         this.mod.addMemory(WasmCodeGen.MEM_PAGES, 256);
         this.mod.addExport('memory', 'memory', 0);
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'proc_exit', 'proc_exit', ['i32'], null);
@@ -405,7 +407,7 @@ export class WasmCodeGen {
         if (bits === 32) return signed ? 'int'  : 'uint32';
         return signed ? 'int64' : 'uint64';
     }
-
+// emitZero
     private coerce(b: FunctionIRBuilder, fromType: string | null, toType: string) {
         if (!fromType) return;
         const from = this.resolveTypeName(fromType);
@@ -996,7 +998,7 @@ export class WasmCodeGen {
             default: return false;
         }
     }
-
+// b.globalGet(this.localArenaTop); b.setLocal(dstIdx);
     compileClass(node: any, explicitName?: string) {
         const className = explicitName || node.name;
         const info = this.classInfo.get(className)!;
@@ -1052,9 +1054,9 @@ export class WasmCodeGen {
                 for (const sp of structParams) {
                     const spCi = this.classInfo.get(sp.type)!;
                     const dstIdx = this.locals.get(sp.name)!.index;
-                    b.globalGet(this.localArenaTop); b.setLocal(dstIdx);
-                    b.getLocal(dstIdx); b.i32Const(spCi.sizeof); b.i32Add();
-                    b.globalSet(this.localArenaTop);
+                    const __tmpIdx = this.emitArenaBump(b, spCi.sizeof);
+                    b.getLocal(__tmpIdx);
+                    b.setLocal(dstIdx);
                     b.getLocal(dstIdx); b.getLocal(sp.wasmParamIdx); b.i32Const(spCi.sizeof);
                     b.memoryCopy();
                 }
@@ -1528,7 +1530,37 @@ export class WasmCodeGen {
         else if (resolved === 'int64' || resolved === 'uint64') b.i64Const(0);
         else b.i32Const(0);
     }
+    // const tmp = b.addLocal(`__sa_${this.tmpCounter++}`, 'i32');
+    /**
+     * Reserva `size` bytes del arena bump. Devuelve el índice del local
+     * que contiene la dirección base del bloque reservado.
+     *
+     * Si el bump sobrepasa `this.arenaLimit`, emite `unreachable` (trap de WASM).
+     * Esto convierte una corrupción silenciosa en un fallo inmediato y localizado.
+     */
+    private emitArenaBump(b: FunctionIRBuilder, size: number): number {
+        const tmp = b.addLocal(`__arena_${this.tmpCounter++}`, 'i32');
+        b.globalGet(this.localArenaTop);
+        b.setLocal(tmp);
 
+        // if (tmp + size > arenaLimit) unreachable;
+        b.getLocal(tmp);
+        b.i32Const(size);
+        b.i32Add();
+        b.i32Const(this.arenaLimit);
+        b.i32GtU();
+        b.if_('void');
+            b.unreachable();
+        b.end();
+
+        // arenaTop = tmp + size;
+        b.getLocal(tmp);
+        b.i32Const(size);
+        b.i32Add();
+        b.globalSet(this.localArenaTop);
+
+        return tmp;
+    }
     collectLocals(node: any, b: FunctionIRBuilder) {
         if (!node) return;
         switch (node.kind) {
@@ -2056,46 +2088,49 @@ export class WasmCodeGen {
     }
 
     compileStmt(node: any) {
-        if (!node) return;
-        const b = this.curFn!;
-        switch (node.kind) {
-            case 'BeginEnd':
-                for (const s of node.statements) this.compileStmt(s);
+    if (!node) return;
+    const b = this.curFn!;
+    switch (node.kind) {
+        case 'BeginEnd':
+            for (const s of node.statements) this.compileStmt(s);
+            return;
+
+        case 'VarDecl': {
+            const resolvedT = this.resolveTypeName(node.type);
+            const ci = this.classInfo.get(resolvedT);
+            const local = this.locals.get(node.name)!;
+
+            if (!node.value && ci) {
+                const tmp = this.emitArenaBump(b, ci.sizeof);
+                b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
+                if (ci.isPolymorphic) {
+                    b.getLocal(tmp);
+                    b.i32Const(ci.typeTag);
+                    b.i32Store(ci.tagOffset, 2);
+                }
+                const ctor0 = this.findCtorForArgCount(ci, 0);
+                if (ctor0) { b.getLocal(tmp); b.callByName(ctor0.wasmName); }
+                b.getLocal(tmp); b.setLocal(local.index);
                 return;
-
-            case 'VarDecl': {
-                const resolvedT = this.resolveTypeName(node.type);
-                const ci = this.classInfo.get(resolvedT);
-                const local = this.locals.get(node.name)!;
-
-                if (!node.value && ci) {
-                    const tmp = b.addLocal(`__sa_${this.tmpCounter++}`, 'i32');
-                    b.globalGet(this.localArenaTop); b.setLocal(tmp);
-                    b.getLocal(tmp); b.i32Const(ci.sizeof); b.i32Add(); b.globalSet(this.localArenaTop);
+            }
+            if (ci && ci.isStruct && node.value) {
+                // Fast path para StructLiteral
+                if (node.value.kind === 'StructLiteral' && node.value._targetType) {
+                    const tmp = this.emitArenaBump(b, ci.sizeof);
                     b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
                     if (ci.isPolymorphic) {
-                        b.getLocal(tmp);
-                        b.i32Const(ci.typeTag);
-                        b.i32Store(ci.tagOffset, 2);
+                        b.getLocal(tmp); b.i32Const(ci.typeTag); b.i32Store(ci.tagOffset, 2);
                     }
-                    const ctor0 = this.findCtorForArgCount(ci, 0);
-                    if (ctor0) { b.getLocal(tmp); b.callByName(ctor0.wasmName); }
-                    b.getLocal(tmp); b.setLocal(local.index);
-                    return;
-                }
-                if (ci && ci.isStruct && node.value) {
-                    // CAMBIO: fast path para StructLiteral (1 alloc, no 2)
-                    if (node.value.kind === 'StructLiteral' && node.value._targetType) {
-                        const tmp = b.addLocal(`__sinit_${this.tmpCounter++}`, 'i32');
-                        b.globalGet(this.localArenaTop); b.setLocal(tmp);
-                        b.getLocal(tmp); b.i32Const(ci.sizeof); b.i32Add(); b.globalSet(this.localArenaTop);
-                        b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
-                        if (ci.isPolymorphic) {
-                            b.getLocal(tmp); b.i32Const(ci.typeTag); b.i32Store(ci.tagOffset, 2);
-                        }
-                        for (const f of node.value.fields) {
-                            const fi = ci.fields.get(f.name);
-                            if (!fi) continue;
+                    for (const f of node.value.fields) {
+                        const fi = ci.fields.get(f.name);
+                        if (!fi) continue;
+                        const fieldCi = this.classInfo.get(this.resolveTypeName(fi.type));
+                        if (fieldCi && fieldCi.isStruct) {
+                            b.getLocal(tmp); b.i32Const(fi.offset); b.i32Add();
+                            this.emitExpr(b, f.value);
+                            b.i32Const(fieldCi.sizeof);
+                            b.memoryCopy();
+                        } else {
                             b.getLocal(tmp);
                             this.emitExprCoerced(b, f.value, fi.type);
                             if (fi.type === 'float') b.f32Store(fi.offset, 2);
@@ -2103,177 +2138,176 @@ export class WasmCodeGen {
                             else if (fi.type === 'int64' || fi.type === 'uint64') b.i64Store(fi.offset, 3);
                             else b.i32Store(fi.offset, 2);
                         }
-                        b.getLocal(tmp); b.setLocal(local.index);
-                        return;
                     }
-                    // Fallback: emitir expr + copiar
-                    const tmp = b.addLocal(`__sinit_${this.tmpCounter++}`, 'i32');
-                    b.globalGet(this.localArenaTop); b.setLocal(tmp);
-                    b.getLocal(tmp); b.i32Const(ci.sizeof); b.i32Add(); b.globalSet(this.localArenaTop);
-                    b.getLocal(tmp); this.emitExpr(b, node.value); b.i32Const(ci.sizeof); b.memoryCopy();
                     b.getLocal(tmp); b.setLocal(local.index);
                     return;
                 }
-                if (node.value) {
-                    this.emitExprCoerced(b, node.value, resolvedT);
-                } else {
-                    this.emitZero(b, node.type);
-                }
-                b.setLocal(local.index);
+                // Fallback: emitir expr + copiar
+                const tmp = this.emitArenaBump(b, ci.sizeof);
+                b.getLocal(tmp); this.emitExpr(b, node.value); b.i32Const(ci.sizeof); b.memoryCopy();
+                b.getLocal(tmp); b.setLocal(local.index);
                 return;
             }
-
-            case 'ExprStatement': {
-                this.emitExpr(b, node.expr);
-                if (this.exprProducesValue(node.expr)) b.drop();
-                return;
+            if (node.value) {
+                this.emitExprCoerced(b, node.value, resolvedT);
+            } else {
+                this.emitZero(b, node.type);
             }
+            b.setLocal(local.index);
+            return;
+        }
 
-            case 'If': {
-                const endLabel = `if_end_${this.tmpCounter++}`;
-                b.block('void', endLabel);
-                for (const br of node.branches) {
-                    const nextLabel = `if_next_${this.tmpCounter++}`;
-                    b.block('void', nextLabel);
-                    this.emitExpr(b, br.condition); b.i32Eqz(); b.brIfTo(nextLabel);
-                    this.compileStmt(br.thenStmt); b.brTo(endLabel); b.end();
-                }
-                if (node.elseStmt) this.compileStmt(node.elseStmt);
-                b.end(); return;
+        case 'ExprStatement': {
+            this.emitExpr(b, node.expr);
+            if (this.exprProducesValue(node.expr)) b.drop();
+            return;
+        }
+
+        case 'If': {
+            const endLabel = `if_end_${this.tmpCounter++}`;
+            b.block('void', endLabel);
+            for (const br of node.branches) {
+                const nextLabel = `if_next_${this.tmpCounter++}`;
+                b.block('void', nextLabel);
+                this.emitExpr(b, br.condition); b.i32Eqz(); b.brIfTo(nextLabel);
+                this.compileStmt(br.thenStmt); b.brTo(endLabel); b.end();
             }
+            if (node.elseStmt) this.compileStmt(node.elseStmt);
+            b.end(); return;
+        }
 
-            case 'While': {
-                const topLabel = `while_top_${this.tmpCounter++}`;
-                const endLabel = `while_end_${this.tmpCounter++}`;
-                b.block('void', endLabel);
-                b.loop('void', topLabel);
+        case 'While': {
+            const topLabel = `while_top_${this.tmpCounter++}`;
+            const endLabel = `while_end_${this.tmpCounter++}`;
+            b.block('void', endLabel);
+            b.loop('void', topLabel);
+            this.emitExpr(b, node.condition); b.i32Eqz(); b.brIfTo(endLabel);
+            this.breakStack.push([endLabel]);
+            this.continueStack.push([topLabel]);
+            this.compileStmt(node.body);
+            this.breakStack.pop(); this.continueStack.pop();
+            b.brTo(topLabel); b.end(); b.end(); return;
+        }
+
+        case 'For': {
+            if (node.init) this.compileStmt(node.init);
+            const topLabel = `for_top_${this.tmpCounter++}`;
+            const endLabel = `for_end_${this.tmpCounter++}`;
+            b.block('void', endLabel);
+            b.loop('void', topLabel);
+            if (node.condition) {
                 this.emitExpr(b, node.condition); b.i32Eqz(); b.brIfTo(endLabel);
-                this.breakStack.push([endLabel]);
-                this.continueStack.push([topLabel]);
-                this.compileStmt(node.body);
-                this.breakStack.pop(); this.continueStack.pop();
-                b.brTo(topLabel); b.end(); b.end(); return;
             }
-
-            case 'For': {
-                if (node.init) this.compileStmt(node.init);
-                const topLabel = `for_top_${this.tmpCounter++}`;
-                const endLabel = `for_end_${this.tmpCounter++}`;
-                b.block('void', endLabel);
-                b.loop('void', topLabel);
-                if (node.condition) {
-                    this.emitExpr(b, node.condition); b.i32Eqz(); b.brIfTo(endLabel);
-                }
-                this.breakStack.push([endLabel]);
-                this.continueStack.push([topLabel]);
-                this.compileStmt(node.body);
-                if (node.update) {
-                    this.emitExpr(b, node.update);
-                    if (this.exprProducesValue(node.update)) b.drop();
-                }
-                this.breakStack.pop(); this.continueStack.pop();
-                b.brTo(topLabel); b.end(); b.end(); return;
+            this.breakStack.push([endLabel]);
+            this.continueStack.push([topLabel]);
+            this.compileStmt(node.body);
+            if (node.update) {
+                this.emitExpr(b, node.update);
+                if (this.exprProducesValue(node.update)) b.drop();
             }
+            this.breakStack.pop(); this.continueStack.pop();
+            b.brTo(topLabel); b.end(); b.end(); return;
+        }
 
-            case 'Switch': {
-                const swType = this.getExprType(node.expr);
-                const isStr = swType === 'string';
-                const isI64Sw = swType === 'int64' || swType === 'uint64';
-                const slotType: 'i32' | 'i64' = isI64Sw ? 'i64' : 'i32';
-                const tmpSlot = b.addLocal(`__sw_${this.tmpCounter++}`, slotType);
-                const endLabel = `sw_end_${this.tmpCounter++}`;
-                b.block('void', endLabel);
-                this.emitExpr(b, node.expr);
-                b.setLocal(tmpSlot);
-                for (const c of node.cases) {
-                    if (c.values === null) {
-                        this.breakStack.push([endLabel]);
-                        for (const s of c.statements) this.compileStmt(s);
-                        this.breakStack.pop(); b.brTo(endLabel); continue;
-                    }
-                    const nextLabel = `sw_next_${this.tmpCounter++}`;
-                    const bodyLabel = `sw_body_${this.tmpCounter++}`;
-                    b.block('void', nextLabel);
-                    b.block('void', bodyLabel);
-                    for (const v of c.values) {
-                        b.getLocal(tmpSlot);
-                        this.emitExprCoerced(b, v, swType);
-                        if (isStr) b.callByName(this.strEq);
-                        else if (isI64Sw) b.i64Eq();
-                        else b.i32Eq();
-                        b.brIfTo(bodyLabel);
-                    }
-                    b.brTo(nextLabel); b.end();
+        case 'Switch': {
+            const swType = this.getExprType(node.expr);
+            const isStr = swType === 'string';
+            const isI64Sw = swType === 'int64' || swType === 'uint64';
+            const slotType: 'i32' | 'i64' = isI64Sw ? 'i64' : 'i32';
+            const tmpSlot = b.addLocal(`__sw_${this.tmpCounter++}`, slotType);
+            const endLabel = `sw_end_${this.tmpCounter++}`;
+            b.block('void', endLabel);
+            this.emitExpr(b, node.expr);
+            b.setLocal(tmpSlot);
+            for (const c of node.cases) {
+                if (c.values === null) {
                     this.breakStack.push([endLabel]);
                     for (const s of c.statements) this.compileStmt(s);
-                    this.breakStack.pop(); b.brTo(endLabel); b.end();
+                    this.breakStack.pop(); b.brTo(endLabel); continue;
                 }
-                b.end(); return;
+                const nextLabel = `sw_next_${this.tmpCounter++}`;
+                const bodyLabel = `sw_body_${this.tmpCounter++}`;
+                b.block('void', nextLabel);
+                b.block('void', bodyLabel);
+                for (const v of c.values) {
+                    b.getLocal(tmpSlot);
+                    this.emitExprCoerced(b, v, swType);
+                    if (isStr) b.callByName(this.strEq);
+                    else if (isI64Sw) b.i64Eq();
+                    else b.i32Eq();
+                    b.brIfTo(bodyLabel);
+                }
+                b.brTo(nextLabel); b.end();
+                this.breakStack.push([endLabel]);
+                for (const s of c.statements) this.compileStmt(s);
+                this.breakStack.pop(); b.brTo(endLabel); b.end();
             }
+            b.end(); return;
+        }
 
-            case 'Break': {
-                const st = this.breakStack[this.breakStack.length - 1];
-                if (st && st.length) b.brTo(st[0]); return;
-            }
-            case 'Continue': {
-                const st = this.continueStack[this.continueStack.length - 1];
-                if (st && st.length) b.brTo(st[0]); return;
-            }
+        case 'Break': {
+            const st = this.breakStack[this.breakStack.length - 1];
+            if (st && st.length) b.brTo(st[0]); return;
+        }
+        case 'Continue': {
+            const st = this.continueStack[this.continueStack.length - 1];
+            if (st && st.length) b.brTo(st[0]); return;
+        }
 
-            case 'Return': {
-                if (node.expr) this.emitExprCoerced(b, node.expr, this.curRetTypeName);
-                this.emitStackCleanup(b); b.return_(); return;
-            }
+        case 'Return': {
+            if (node.expr) this.emitExprCoerced(b, node.expr, this.curRetTypeName);
+            this.emitStackCleanup(b); b.return_(); return;
+        }
 
-            case 'Delete': {
-                const t = this.getExprType(node.target);
-                if (t === 'string') {
-                    this.emitExpr(b, node.target);
-                    b.i32Const(4);
-                    b.i32Sub();
-                    b.callByName(this.allocator.free);
-                    return;
-                }
-                if (t && t.endsWith('[]')) {
-                    const elemT = t.slice(0, -2);
-                    const ci = this.classInfo.get(elemT);
-                    if (ci && ci.dtor) {
-                        const tmpArr  = b.addLocal(`__darr_${this.tmpCounter++}`, 'i32');
-                        const iLoc    = b.addLocal(`__di_${this.tmpCounter++}`, 'i32');
-                        const nLoc    = b.addLocal(`__dn_${this.tmpCounter++}`, 'i32');
-                        const elemLoc = b.addLocal(`__de_${this.tmpCounter++}`, 'i32');
-                        const topL    = `darr_top_${this.tmpCounter++}`, endL = `darr_end_${this.tmpCounter++}`;
-                        this.emitExpr(b, node.target); b.setLocal(tmpArr);
-                        b.getLocal(tmpArr); b.i32Const(4); b.i32Sub(); b.i32Load(0, 2); b.setLocal(nLoc);
-                        b.i32Const(0); b.setLocal(iLoc);
-                        b.block('void', endL);
-                        b.loop('void', topL);
-                            b.getLocal(iLoc); b.getLocal(nLoc); b.i32GeU(); b.brIfTo(endL);
-                            b.getLocal(tmpArr); b.getLocal(iLoc); b.i32Const(4); b.i32Mul(); b.i32Add();
-                            b.i32Load(0, 2); b.setLocal(elemLoc);
-                            b.getLocal(elemLoc); b.i32Const(0); b.i32GtS();
-                            b.if_('void'); b.getLocal(elemLoc); b.callByName(ci.dtor); b.end();
-                            b.getLocal(iLoc); b.i32Const(1); b.i32Add(); b.setLocal(iLoc);
-                            b.brTo(topL);
-                        b.end(); b.end();
-                        b.getLocal(tmpArr); b.i32Const(4); b.i32Sub(); b.callByName(this.allocator.free);
-                        return;
-                    }
-                }
-                if (t && this.classInfo.has(t)) {
-                    const ci = this.classInfo.get(t)!;
-                    const tmp = b.addLocal(`__dobj_${this.tmpCounter++}`, 'i32');
-                    this.emitExpr(b, node.target); b.setLocal(tmp);
-                    if (ci.dtor) { b.getLocal(tmp); b.callByName(ci.dtor); }
-                    b.getLocal(tmp); b.callByName(this.allocator.free);
-                    return;
-                }
-                this.emitExpr(b, node.target); b.callByName(this.allocator.free);
+        case 'Delete': {
+            const t = this.getExprType(node.target);
+            if (t === 'string') {
+                this.emitExpr(b, node.target);
+                b.i32Const(4);
+                b.i32Sub();
+                b.callByName(this.allocator.free);
                 return;
             }
+            if (t && t.endsWith('[]')) {
+                const elemT = t.slice(0, -2);
+                const ci = this.classInfo.get(elemT);
+                if (ci && ci.dtor) {
+                    const tmpArr  = b.addLocal(`__darr_${this.tmpCounter++}`, 'i32');
+                    const iLoc    = b.addLocal(`__di_${this.tmpCounter++}`, 'i32');
+                    const nLoc    = b.addLocal(`__dn_${this.tmpCounter++}`, 'i32');
+                    const elemLoc = b.addLocal(`__de_${this.tmpCounter++}`, 'i32');
+                    const topL    = `darr_top_${this.tmpCounter++}`, endL = `darr_end_${this.tmpCounter++}`;
+                    this.emitExpr(b, node.target); b.setLocal(tmpArr);
+                    b.getLocal(tmpArr); b.i32Const(4); b.i32Sub(); b.i32Load(0, 2); b.setLocal(nLoc);
+                    b.i32Const(0); b.setLocal(iLoc);
+                    b.block('void', endL);
+                    b.loop('void', topL);
+                        b.getLocal(iLoc); b.getLocal(nLoc); b.i32GeU(); b.brIfTo(endL);
+                        b.getLocal(tmpArr); b.getLocal(iLoc); b.i32Const(4); b.i32Mul(); b.i32Add();
+                        b.i32Load(0, 2); b.setLocal(elemLoc);
+                        b.getLocal(elemLoc); b.i32Const(0); b.i32GtS();
+                        b.if_('void'); b.getLocal(elemLoc); b.callByName(ci.dtor); b.end();
+                        b.getLocal(iLoc); b.i32Const(1); b.i32Add(); b.setLocal(iLoc);
+                        b.brTo(topL);
+                    b.end(); b.end();
+                    b.getLocal(tmpArr); b.i32Const(4); b.i32Sub(); b.callByName(this.allocator.free);
+                    return;
+                }
+            }
+            if (t && this.classInfo.has(t)) {
+                const ci = this.classInfo.get(t)!;
+                const tmp = b.addLocal(`__dobj_${this.tmpCounter++}`, 'i32');
+                this.emitExpr(b, node.target); b.setLocal(tmp);
+                if (ci.dtor) { b.getLocal(tmp); b.callByName(ci.dtor); }
+                b.getLocal(tmp); b.callByName(this.allocator.free);
+                return;
+            }
+            this.emitExpr(b, node.target); b.callByName(this.allocator.free);
+            return;
         }
     }
-// case 'Delete':
+}
+
     emitExpr(b: FunctionIRBuilder, node: any) {
         if (!node) return;
         switch (node.kind) {
@@ -2315,9 +2349,7 @@ export class WasmCodeGen {
                     throw new Error(`WASM: StructLiteral solo aplicable a structs, '${targetT}' es clase`);
                 }
 
-                const tmp = b.addLocal(`__sl_${this.tmpCounter++}`, 'i32');
-                b.globalGet(this.localArenaTop); b.setLocal(tmp);
-                b.getLocal(tmp); b.i32Const(ci.sizeof); b.i32Add(); b.globalSet(this.localArenaTop);
+                const tmp = this.emitArenaBump(b, ci.sizeof);
                 b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
                 if (ci.isPolymorphic) {
                     b.getLocal(tmp); b.i32Const(ci.typeTag); b.i32Store(ci.tagOffset, 2);
@@ -2325,12 +2357,21 @@ export class WasmCodeGen {
                 for (const f of node.fields) {
                     const fi = ci.fields.get(f.name);
                     if (!fi) continue;
-                    b.getLocal(tmp);
-                    this.emitExprCoerced(b, f.value, fi.type);
-                    if (fi.type === 'float') b.f32Store(fi.offset, 2);
-                    else if (fi.type === 'double') b.f64Store(fi.offset, 3);
-                    else if (fi.type === 'int64' || fi.type === 'uint64') b.i64Store(fi.offset, 3);
-                    else b.i32Store(fi.offset, 2);
+                    const fieldCi = this.classInfo.get(this.resolveTypeName(fi.type));
+                    if (fieldCi && fieldCi.isStruct) {
+                        // struct inline: copiar sizeof bytes desde el src
+                        b.getLocal(tmp); b.i32Const(fi.offset); b.i32Add();   // dst
+                        this.emitExpr(b, f.value);                             // src (puntero)
+                        b.i32Const(fieldCi.sizeof);                            // len
+                        b.memoryCopy();
+                    } else {
+                        b.getLocal(tmp);
+                        this.emitExprCoerced(b, f.value, fi.type);
+                        if (fi.type === 'float') b.f32Store(fi.offset, 2);
+                        else if (fi.type === 'double') b.f64Store(fi.offset, 3);
+                        else if (fi.type === 'int64' || fi.type === 'uint64') b.i64Store(fi.offset, 3);
+                        else b.i32Store(fi.offset, 2);
+                    }
                 }
                 b.getLocal(tmp);
                 return;
@@ -3232,4 +3273,7 @@ export class WasmCodeGen {
                 throw new Error(`WASM: expresión no soportada '${node.kind}'`);
         }
     }
-}// case 'NumberLiteral':
+}
+
+
+// compileClass
