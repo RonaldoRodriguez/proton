@@ -15,7 +15,6 @@
 
 Para el caso de Deno, `--allow-read=.`, puede ser reemplazado por `deno run --sloppy-imports --allow-write --allow-read src/main.ts generic.cyn -o generic.wasm`
 
-Aquí tienes el contenido para el README, organizado por complejidad. Los demos están **verificados mentalmente contra el codegen** que revisamos, así que deberían compilar tal cual (salvo el último, que está pensado para *fallar* y demostrar el arena).
 
 ---
 
