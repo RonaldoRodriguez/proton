@@ -881,7 +881,10 @@ export class WasmCodeGen {
             if (m.isStatic) {
                 const gname = `${mangled}$${m.name}`;
                 const wt = this.wasmType(resolvedType);
-                this.mod.addGlobal(gname, wt, true, wt === 'f64' ? 0.0 : wt === 'f32' ? 0.0 : wt === 'i64' ? 0n : 0);
+                const initialValue = resolvedType === 'string'
+                    ? this.emptyStringOffset()
+                    : wt === 'f64' ? 0.0 : wt === 'f32' ? 0.0 : wt === 'i64' ? 0n : 0;
+                this.mod.addGlobal(gname, wt, true, initialValue);
                 ci.statics.set(m.name, { globalName: gname, type: resolvedType });
             } else {
                 const fieldCi = this.classInfo.get(resolvedType);
@@ -1562,10 +1565,43 @@ export class WasmCodeGen {
     emitZero(b: FunctionIRBuilder, type: string) {
         if (this.isFnPtrType(type)) { b.i32Const(0); return; }
         const resolved = this.resolveTypeName(type);
-        if (resolved === 'float') b.f32Const(0);
+        if (resolved === 'string') b.i32Const(this.emptyStringOffset());
+        else if (resolved === 'float') b.f32Const(0);
         else if (resolved === 'double') b.f64Const(0);
         else if (resolved === 'int64' || resolved === 'uint64') b.i64Const(0);
         else b.i32Const(0);
+    }
+
+    private emptyStringOffset(): number {
+        return this.stringPool.add('').offset;
+    }
+
+    private emitDefaultFields(b: FunctionIRBuilder, ci: ClassInfo, objectPtr: number): void {
+        for (const field of ci.fields.values()) {
+            const type = this.resolveTypeName(field.type);
+            if (type === 'string') {
+                b.getLocal(objectPtr);
+                if (field.offset !== 0) {
+                    b.i32Const(field.offset);
+                    b.i32Add();
+                }
+                b.i32Const(this.emptyStringOffset());
+                b.i32Store(0, 2);
+                continue;
+            }
+
+            const nested = this.classInfo.get(type);
+            if (nested?.isStruct) {
+                const nestedPtr = b.addLocal(`__default_${this.tmpCounter++}`, 'i32');
+                b.getLocal(objectPtr);
+                if (field.offset !== 0) {
+                    b.i32Const(field.offset);
+                    b.i32Add();
+                }
+                b.setLocal(nestedPtr);
+                this.emitDefaultFields(b, nested, nestedPtr);
+            }
+        }
     }
     // const tmp = b.addLocal(`__sa_${this.tmpCounter++}`, 'i32');
     /**
@@ -2140,6 +2176,7 @@ export class WasmCodeGen {
             if (!node.value && ci) {
                 const tmp = this.emitArenaBump(b, ci.sizeof);
                 b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
+                this.emitDefaultFields(b, ci, tmp);
                 if (ci.isPolymorphic) {
                     b.getLocal(tmp);
                     b.i32Const(ci.typeTag);
@@ -2155,6 +2192,7 @@ export class WasmCodeGen {
                 if (node.value.kind === 'StructLiteral' && node.value._targetType) {
                     const tmp = this.emitArenaBump(b, ci.sizeof);
                     b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
+                    this.emitDefaultFields(b, ci, tmp);
                     if (ci.isPolymorphic) {
                         b.getLocal(tmp); b.i32Const(ci.typeTag); b.i32Store(ci.tagOffset, 2);
                     }
@@ -2385,6 +2423,7 @@ export class WasmCodeGen {
 
                 const tmp = this.emitArenaBump(b, ci.sizeof);
                 b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
+                this.emitDefaultFields(b, ci, tmp);
                 if (ci.isPolymorphic) {
                     b.getLocal(tmp); b.i32Const(ci.typeTag); b.i32Store(ci.tagOffset, 2);
                 }
@@ -3221,6 +3260,7 @@ export class WasmCodeGen {
                 const tmp = b.addLocal(`__new_${this.tmpCounter++}`, 'i32');
                 b.i32Const(ci.sizeof); b.callByName(this.allocator.malloc); b.setLocal(tmp);
                 b.getLocal(tmp); b.i32Const(0); b.i32Const(ci.sizeof); b.memoryFill();
+                this.emitDefaultFields(b, ci, tmp);
                 if (ci.isPolymorphic) {
                     b.getLocal(tmp);
                     b.i32Const(ci.typeTag);
