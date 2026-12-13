@@ -1281,13 +1281,28 @@ export class WasmCodeGen {
         const ci = this.classInfo.get(this.resolveTypeName(t));
         return ci && ci.isStruct ? ci : null;
     }
-// case 'NumberLiteral':
+
     getExprType(node: any): string | null {
         if (!node) return null;
         switch (node.kind) {
             case 'ThisExpr': return this.curClass;
 
             case 'Identifier': {
+                // FIX 1: acceso a miembro estático de otra clase (Global.e, Foo.name desde fuera, etc.)
+                if (node._resolvedStaticField) {
+                    const ci = this.classInfo.get(node._resolvedStaticField.className);
+                    if (ci && ci.statics.has(node._resolvedStaticField.fieldName)) {
+                        return ci.statics.get(node._resolvedStaticField.fieldName)!.type;
+                    }
+                }
+                if (node._resolvedStaticFn) {
+                    const ci = this.classInfo.get(node._resolvedStaticFn.className);
+                    if (ci) {
+                        const m = this.findStaticMethod(ci, node._resolvedStaticFn.methodName);
+                        if (m && m.hasBody) return `fn(${m.paramTypes.join(',')})->${m.retTypeName}`;
+                    }
+                }
+
                 if (this.captures.has(node.name)) return this.captures.get(node.name)!.type;
                 if (this.locals.has(node.name)) return this.locals.get(node.name)!.type;
                 if (this.curClass) {
@@ -1357,12 +1372,11 @@ export class WasmCodeGen {
                 return this.resolveTypeName(rawElem) + '[]'.repeat(dims);
             }
 
-            // NUEVO: StructLiteral devuelve el tipo del contexto
             case 'StructLiteral':
                 return node._targetType || null;
 
             case 'NumberLiteral':
-                if (node.isFloat32) return 'float';   // ← AÑADIR ESTA LÍNEA
+                if (node.isFloat32) return 'float';
                 if (typeof node.value === 'bigint') {
                     if (node.isUnsigned) return 'uint64';
                     if (node.value >= 0n && node.value <= 9223372036854775807n) return 'int64';
@@ -1457,7 +1471,7 @@ export class WasmCodeGen {
             default: return null;
         }
     }
-
+// emitExpr
     resolveCallInfo(node: any): MethodInfo | null {
         if (node._resolvedMethodSig && node._resolvedMethodClass) {
             const ci = this.classInfo.get(node._resolvedMethodClass);
@@ -2316,14 +2330,14 @@ export class WasmCodeGen {
     }
 }
 
-    emitExpr(b: FunctionIRBuilder, node: any) {
+        emitExpr(b: FunctionIRBuilder, node: any) {
         if (!node) return;
         switch (node.kind) {
             case 'NumberLiteral':
-                if (node.isFloat32) {          // ← AÑADIR ESTAS 3 LÍNEAS
-                    b.f32Const(node.value);    //
-                    return;                    //
-                }                              //
+                if (node.isFloat32) {
+                    b.f32Const(node.value);
+                    return;
+                }
                 if (typeof node.value === 'bigint') {
                     b.i64Const(node.value);
                 } else if (Number.isInteger(node.value)) {
@@ -2335,7 +2349,7 @@ export class WasmCodeGen {
                         b.i64Const(BigInt(node.value));
                     }
                 } else {
-                    b.f64Const(node.value);    // ← simplificar: ya no hay ternario
+                    b.f64Const(node.value);
                 }
                 return;
             case 'BooleanLiteral': b.i32Const(node.value ? 1 : 0); return;
@@ -2345,9 +2359,6 @@ export class WasmCodeGen {
                 b.i32Const(ref.offset); return;
             }
 
-            // NUEVO: StructLiteral → arena alloc, zero-init, escribe campos,
-            // deja address en pila. Solo válido para structs (semántica
-            // rechaza clases aquí).
             case 'StructLiteral': {
                 const targetT = node._targetType;
                 if (!targetT) throw new Error('WASM: StructLiteral sin _targetType (bug semántico)');
@@ -2367,10 +2378,9 @@ export class WasmCodeGen {
                     if (!fi) continue;
                     const fieldCi = this.classInfo.get(this.resolveTypeName(fi.type));
                     if (fieldCi && fieldCi.isStruct) {
-                        // struct inline: copiar sizeof bytes desde el src
-                        b.getLocal(tmp); b.i32Const(fi.offset); b.i32Add();   // dst
-                        this.emitExpr(b, f.value);                             // src (puntero)
-                        b.i32Const(fieldCi.sizeof);                            // len
+                        b.getLocal(tmp); b.i32Const(fi.offset); b.i32Add();
+                        this.emitExpr(b, f.value);
+                        b.i32Const(fieldCi.sizeof);
                         b.memoryCopy();
                     } else {
                         b.getLocal(tmp);
@@ -2409,6 +2419,29 @@ export class WasmCodeGen {
                 }
                 const l = this.locals.get(node.name);
                 if (l) { b.getLocal(l.index); return; }
+
+                // FIX 2: lectura de miembro estático de otra clase (Global.e, etc.)
+                if (node._resolvedStaticField) {
+                    const ci = this.classInfo.get(node._resolvedStaticField.className);
+                    if (ci && ci.statics.has(node._resolvedStaticField.fieldName)) {
+                        b.globalGet(ci.statics.get(node._resolvedStaticField.fieldName)!.globalName);
+                        return;
+                    }
+                }
+                if (node._resolvedStaticFn) {
+                    const ci = this.classInfo.get(node._resolvedStaticFn.className);
+                    if (ci) {
+                        const m = this.findStaticMethod(ci, node._resolvedStaticFn.methodName);
+                        if (m && m.hasBody) {
+                            const idx = this.funcTableIndex.get(m.wasmName);
+                            if (idx !== undefined) {
+                                b.i32Const(this.getStaticClosureAddr(m.wasmName, idx));
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 if (this.curClass) {
                     const ci = this.classInfo.get(this.curClass)!;
                     if (ci.fields.has(node.name)) {
@@ -2734,6 +2767,18 @@ export class WasmCodeGen {
                         this.emitExprCoerced(b, node.expr, l.type);
                         b.setLocal(l.index); return;
                     }
+
+                    // FIX 3: asignación a miembro estático de otra clase (Global.e = ..., etc.)
+                    if (t._resolvedStaticField) {
+                        const ci = this.classInfo.get(t._resolvedStaticField.className);
+                        if (ci && ci.statics.has(t._resolvedStaticField.fieldName)) {
+                            const fInfo = ci.statics.get(t._resolvedStaticField.fieldName)!;
+                            this.emitExprCoerced(b, node.expr, fInfo.type);
+                            b.globalSet(fInfo.globalName);
+                            return;
+                        }
+                    }
+
                     if (this.curClass) {
                         const ci = this.classInfo.get(this.curClass)!;
                         if (ci.fields.has(t.name)) {
@@ -2760,7 +2805,6 @@ export class WasmCodeGen {
                     if (!ci) throw new Error(`WASM: clase '${objT}' no declarada`);
                     const f = ci.fields.get(t.property);
                     if (!f) throw new Error(`WASM: campo '${t.property}' no existe en '${objT}'`);
-                    // NUEVO: si el campo es struct → memory.copy
                     const fCi = this.classInfo.get(this.resolveTypeName(f.type));
                     if (fCi && fCi.isStruct) {
                         this.emitExpr(b, t.object);
@@ -2781,7 +2825,6 @@ export class WasmCodeGen {
                     const elemT = this.arrayElemType(t.array);
                     const es = elemT ? this.elemSizeOf(elemT) : 4;
                     this.emitIndexAddr(b, t.array, t.index, es);
-                    // NUEVO: si el elemento es struct → memory.copy
                     const resolvedElemT = elemT ? this.resolveTypeName(elemT) : null;
                     const elemCi = resolvedElemT ? this.classInfo.get(resolvedElemT) : null;
                     if (elemCi && elemCi.isStruct) {
@@ -2833,6 +2876,34 @@ export class WasmCodeGen {
                 }
 
                 if (t.kind === 'Identifier') {
+                    // FIX 4: compound sobre miembro estático de otra clase (Global.e += ..., etc.)
+                    if (t._resolvedStaticField) {
+                        const ci = this.classInfo.get(t._resolvedStaticField.className);
+                        if (ci && ci.statics.has(t._resolvedStaticField.fieldName)) {
+                            const fInfo = ci.statics.get(t._resolvedStaticField.fieldName)!;
+                            const isI64 = fInfo.type === 'int64' || fInfo.type === 'uint64';
+                            const isF32 = fInfo.type === 'float';
+                            const isF64 = fInfo.type === 'double';
+                            b.globalGet(fInfo.globalName);
+                            this.emitExprCoerced(b, node.expr, fInfo.type);
+                            if (isI64) {
+                                const im: any = { '+': 'i64Add', '-': 'i64Sub', '*': 'i64Mul', '/': 'i64DivS', '%': 'i64RemS' };
+                                (b as any)[im[node.binOp]]();
+                            } else if (isF32) {
+                                const fm: any = { '+': 'f32Add', '-': 'f32Sub', '*': 'f32Mul', '/': 'f32Div' };
+                                (b as any)[fm[node.binOp]]();
+                            } else if (isF64) {
+                                const fm: any = { '+': 'f64Add', '-': 'f64Sub', '*': 'f64Mul', '/': 'f64Div' };
+                                (b as any)[fm[node.binOp]]();
+                            } else {
+                                const im: any = { '+': 'i32Add', '-': 'i32Sub', '*': 'i32Mul', '/': 'i32DivS', '%': 'i32RemS' };
+                                (b as any)[im[node.binOp]]();
+                            }
+                            b.globalSet(fInfo.globalName);
+                            return;
+                        }
+                    }
+
                     const l = this.locals.get(t.name);
                     if (!l) throw new Error(`WASM: compound a no-local`);
                     const isI64 = l.type === 'int64' || l.type === 'uint64';
@@ -2920,6 +2991,25 @@ export class WasmCodeGen {
                 }
 
                 if (t.kind === 'Identifier') {
+                    // FIX 5: ++/-- sobre miembro estático de otra clase (Global.e++, etc.)
+                    if (t._resolvedStaticField) {
+                        const ci = this.classInfo.get(t._resolvedStaticField.className);
+                        if (ci && ci.statics.has(t._resolvedStaticField.fieldName)) {
+                            const fInfo = ci.statics.get(t._resolvedStaticField.fieldName)!;
+                            const isI64 = fInfo.type === 'int64' || fInfo.type === 'uint64';
+                            b.globalGet(fInfo.globalName);
+                            if (isI64) {
+                                b.i64Const(1);
+                                if (node.op === '++') b.i64Add(); else b.i64Sub();
+                            } else {
+                                b.i32Const(1);
+                                if (node.op === '++') b.i32Add(); else b.i32Sub();
+                            }
+                            b.globalSet(fInfo.globalName);
+                            return;
+                        }
+                    }
+
                     const l = this.locals.get(t.name);
                     if (!l) throw new Error(`WASM: incremento a no-local`);
                     const isI64 = l.type === 'int64' || l.type === 'uint64';
@@ -3153,7 +3243,6 @@ export class WasmCodeGen {
                         b.getLocal(nLoc); b.i32Const(elemSize); b.i32Mul(); b.i32Add();
                         b.callByName(this.allocator.malloc); b.setLocal(blkLoc);
                         b.getLocal(blkLoc); b.getLocal(nLoc); b.i32Store(0, 2);
-                        // CAMBIO: zero-init del data section
                         b.getLocal(blkLoc); b.i32Const(4); b.i32Add();
                         b.i32Const(0);
                         b.getLocal(nLoc); b.i32Const(elemSize); b.i32Mul();
@@ -3203,7 +3292,6 @@ export class WasmCodeGen {
                 const elemT = this.arrayElemType(node.array);
                 const es = elemT ? this.elemSizeOf(elemT) : 4;
                 this.emitIndexAddr(b, node.array, node.index, es);
-                // NUEVO: si el elemento es struct, dejamos el ADDRESS en la pila
                 const resolvedElemT = elemT ? this.resolveTypeName(elemT) : null;
                 const ci = resolvedElemT ? this.classInfo.get(resolvedElemT) : null;
                 if (ci && ci.isStruct) return;
@@ -3230,7 +3318,6 @@ export class WasmCodeGen {
                 if (!ci) throw new Error(`WASM: clase '${objT}' no declarada`);
                 const f = ci.fields.get(node.property);
                 if (!f) throw new Error(`WASM: campo '${node.property}' no existe en '${objT}'`);
-                // NUEVO: si el campo es struct, dejamos el ADDRESS
                 const fCi = this.classInfo.get(this.resolveTypeName(f.type));
                 if (fCi && fCi.isStruct) {
                     this.emitExpr(b, node.object);
@@ -3283,5 +3370,5 @@ export class WasmCodeGen {
     }
 }
 
-
+// getExprType
 // compileClass

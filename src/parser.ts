@@ -10,7 +10,8 @@ const COMPOUND_OPS: Record<string, string> = {
 
 const STMT_STARTERS = ['if', 'while', 'for', 'switch', 'return', 'break', 'continue', 'delete'];
 const CLASS_MODIFIERS = ['public', 'private', 'protected', 'static', 'virtual', 'override'];
-// if (this.match('lbraken', '{')) {
+const TOPLEVEL_MODIFIERS = ['public', 'private', 'protected', 'static', 'const', 'virtual', 'override'];
+
 function decodeStringEscapes(raw: string): string {
     let out = '';
     let i = 0;
@@ -66,9 +67,6 @@ export class Parser {
     errors: any[] = [];
     sourceFile: string = '';
 
-    // Seguimiento de tamaños fijos de array en declaraciones tipo `T[N]`.
-    // Cada llamada a parseTypeName() empuja un frame; el resultado del frame
-    // más externo queda en _lastTypeSizes.
     private _typeNameFrameStack: number[][] = [];
     private _lastTypeSizes: number[] | null = null;
 
@@ -125,7 +123,9 @@ export class Parser {
                 (tok.lexeme === 'include' || tok.lexeme === 'import' || tok.lexeme === 'using' ||
                  tok.lexeme === 'class' || tok.lexeme === 'struct' || tok.lexeme === 'enum' ||
                  tok.lexeme === 'interface' || tok.lexeme === 'abstract' ||
-                 tok.lexeme === 'namespace')) return;
+                 tok.lexeme === 'namespace' ||
+                 TOPLEVEL_MODIFIERS.includes(tok.lexeme) ||
+                 BUILTIN_TYPES.includes(tok.lexeme))) return;
             if (level === 'class' && tok.kind === 'keyword' && CLASS_MODIFIERS.includes(tok.lexeme)) return;
             if (level === 'stmt') {
                 if (tok.kind === 'lbraken') return;
@@ -136,11 +136,6 @@ export class Parser {
         }
     }
 
-    // ── Generic helpers ──────────────────────────────────────────
-    /**
-     * Consume '>'. Si el lexer fusionó '>>' (caso `Map<K, Box<V>>`),
-     * lo parte en dos tokens '>' y consume uno.
-     */
     matchGenericClose(): void {
         if (this.check('operator', '>')) { this.advance(); return; }
         if (this.check('operator', '>>')) {
@@ -181,11 +176,6 @@ export class Parser {
         return args;
     }
 
-    /**
-     * Escanea desde un token '<' hasta encontrar el '>' o '>>' que cierra
-     * balanceando profundidad. Devuelve la posición (índice) inmediatamente
-     * posterior al cierre, o null si no se puede cerrar.
-     */
     private scanGenericClose(startPos: number): number | null {
         if (this.tokens[startPos]?.kind !== 'operator' || this.tokens[startPos].lexeme !== '<') return null;
         let depth = 0;
@@ -204,10 +194,6 @@ export class Parser {
         return null;
     }
 
-    /**
-     * Avanza sobre cualquier sufijo de array (`[]` o `[N]`) desde `startPos`.
-     * Retorna la posición del primer token que ya no es `[`.
-     */
     private skipArraySuffix(startPos: number): number {
         let j = startPos;
         while (this.tokens[j]?.kind === 'lbrack') {
@@ -218,21 +204,15 @@ export class Parser {
                 else if (this.tokens[j].kind === 'rbrack') depth--;
                 j++;
             }
-            if (depth !== 0) return startPos; // malformado, no saltar
+            if (depth !== 0) return startPos;
         }
         return j;
     }
 
-    /**
-     * Convierte los tamaños capturados en `T[N]` a nodos AST válidos.
-     * Semántica y codegen esperan `NewArrayExpr.sizes` como `Expression[]`,
-     * así que sintetizamos `NumberLiteral` en vez de pasar `number`s crudos.
-     */
     private _sizesToNodes(sizes: number[]): any[] {
         return sizes.map(n => ({ kind: 'NumberLiteral', value: n }));
     }
 
-    // ── using ────────────────────────────────────────────────────
     parseUsingDecl() {
         const start = this.previous();
         const parts = [this.consume('identifier', undefined, 'Se esperaba un identificador tras using').lexeme];
@@ -244,7 +224,6 @@ export class Parser {
         return this.at({ kind: 'UsingDecl', name: parts.join('::'), parts, isWildcard }, start);
     }
 
-    // ── include ──────────────────────────────────────────────────
     parseIncludeDecl() {
         const start = this.previous();
         const pathTok = this.consume('string', undefined, "Se esperaba un string literal después de 'include'");
@@ -254,7 +233,6 @@ export class Parser {
         return this.at({ kind: 'IncludeDecl', path }, start);
     }
 
-    // ── import ───────────────────────────────────────────────────
     parseImportDecl() {
         const start = this.previous();
 
@@ -304,7 +282,43 @@ export class Parser {
         throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Sintaxis de import inválida`);
     }
 
-    // ── Programa ─────────────────────────────────────────────────
+    isTopLevelMemberStart() {
+        const t = this.peek();
+        if (t.kind === 'keyword' && TOPLEVEL_MODIFIERS.includes(t.lexeme)) return true;
+        return this.isTypeName();
+    }
+
+    parseTopLevelMember() {
+        let isStatic = false, isVirtual = false, isOverride = false, isConst = false;
+        let visibility = 'public';
+
+        while (this.check('keyword', 'static') || this.check('keyword', 'const') ||
+               this.check('keyword', 'public') || this.check('keyword', 'private') ||
+               this.check('keyword', 'protected') || this.check('keyword', 'virtual') ||
+               this.check('keyword', 'override')) {
+            const mod = this.advance().lexeme;
+            if (mod === 'static') isStatic = true;
+            else if (mod === 'const') isConst = true;
+            else if (mod === 'virtual') isVirtual = true;
+            else if (mod === 'override') isOverride = true;
+            else visibility = mod;
+            if (this.check('operator', ':')) this.advance();
+        }
+
+        if (!this.isTypeName()) {
+            const tok = this.peek();
+            throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba un tipo de datos para la declaración top-level, se encontró '${tok.lexeme}'`);
+        }
+        const declaredType = this.parseTypeName();
+        const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del método o variable');
+
+        if (this.check('lparen', '(')) {
+            return this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok);
+        }
+
+        return this.parseClassFieldDecl(visibility, isStatic, isConst, declaredType, nameTok);
+    }
+
     parseProgram() {
         const body = [];
         while (!this.isAtEnd() && !this.check('eof')) {
@@ -322,9 +336,10 @@ export class Parser {
                 else if (this.match('keyword', 'struct')) body.push(this.parseStructDecl());
                 else if (this.match('keyword', 'enum')) body.push(this.parseEnumDecl());
                 else if (this.match('keyword', 'interface')) body.push(this.parseClassDecl(true, true));
+                else if (this.isTopLevelMemberStart()) body.push(this.parseTopLevelMember());
                 else {
                     const tok = this.peek();
-                    throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba 'include', 'import', 'using', 'class', 'struct', 'enum', 'interface' o 'namespace', se encontró '${tok.lexeme}'`);
+                    throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba 'include', 'import', 'using', 'class', 'struct', 'enum', 'interface', 'namespace' o una declaración top-level, se encontró '${tok.lexeme}'`);
                 }
             } catch (e) {
                 this.errors.push(e);
@@ -368,14 +383,10 @@ export class Parser {
         return this.at({ kind: 'NamespaceDecl', name: nameTok.lexeme, body }, nameTok);
     }
 
-    // ── struct ───────────────────────────────────────────────────
     parseStructDecl() {
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del struct');
-
-        // <T, U: Bound>
         let typeParams: { name: string; bound: string | null }[] = [];
         if (this.check('operator', '<')) typeParams = this.parseTypeParams();
-
         this.consume('lbraken', '{', "Se esperaba '{' para el cuerpo del struct");
         const members = [];
         while (!this.isAtEnd() && !this.check('rbraken', '}')) {
@@ -395,29 +406,17 @@ export class Parser {
             }
             this.consume('semicolon', undefined, "Se esperaba ';' al final del campo del struct");
             members.push(this.at({
-                kind: 'FieldDecl',
-                visibility: 'public',
-                isStatic: false,
-                isConst: false,
-                type: fieldType,
-                name: fieldName.lexeme,
-                value,
+                kind: 'FieldDecl', visibility: 'public', isStatic: false, isConst: false,
+                type: fieldType, name: fieldName.lexeme, value,
             }, fieldName));
         }
         this.consume('rbraken', '}', "Se esperaba '}' al cerrar el struct");
         return this.at({
-            kind: 'ClassDecl',
-            name: nameTok.lexeme,
-            base: null,
-            members,
-            isInterface: false,
-            isAbstract: false,
-            isStruct: true,
-            typeParams,
+            kind: 'ClassDecl', name: nameTok.lexeme, base: null, members,
+            isInterface: false, isAbstract: false, isStruct: true, typeParams,
         }, nameTok);
     }
 
-    // ── enum ─────────────────────────────────────────────────────
     parseEnumDecl() {
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del enum');
         this.consume('lbraken', '{', "Se esperaba '{' para el cuerpo del enum");
@@ -435,18 +434,13 @@ export class Parser {
         return this.at({ kind: 'EnumDecl', name: nameTok.lexeme, members }, nameTok);
     }
 
-    // ── class ────────────────────────────────────────────────────
     parseClassDecl(isInterface: boolean, isAbstract: boolean) {
         const nameTok = this.consume('identifier', undefined,
             isInterface ? 'Se esperaba el nombre de la interface' : 'Se esperaba el nombre de la clase');
-
         let typeParams: { name: string; bound: string | null }[] = [];
         if (this.check('operator', '<')) typeParams = this.parseTypeParams();
-
         let isFinal = false;
-        if (this.match('keyword', 'final') || this.match('keyword', 'sealed')) {
-            isFinal = true;
-        }
+        if (this.match('keyword', 'final') || this.match('keyword', 'sealed')) isFinal = true;
         let base = null;
         if (this.match('operator', ':')) {
             let baseVisibility = 'public';
@@ -464,7 +458,6 @@ export class Parser {
             base = { visibility: baseVisibility, name: baseName };
         }
         this.consume('lbraken', '{', `Se esperaba '{' para el cuerpo de ${isInterface ? 'la interface' : 'la clase'}`);
-
         const members = [];
         let currentVisibility = isInterface ? 'public' : 'private';
         while (!this.isAtEnd() && !this.check('rbraken', '}')) {
@@ -484,14 +477,8 @@ export class Parser {
         }
         this.consume('rbraken', '}', `Se esperaba '}' al cerrar ${isInterface ? 'la interface' : 'la clase'}`);
         return this.at({
-            kind: 'ClassDecl',
-            name: nameTok.lexeme,
-            base,
-            members,
-            isInterface,
-            isAbstract: isAbstract || isInterface,
-            isFinal,
-            typeParams,
+            kind: 'ClassDecl', name: nameTok.lexeme, base, members,
+            isInterface, isAbstract: isAbstract || isInterface, isFinal, typeParams,
         }, nameTok);
     }
 
@@ -624,7 +611,6 @@ export class Parser {
         return this.at({ kind: 'FieldDecl', visibility, isStatic, isConst, type: fieldType, name: nameTok.lexeme, value }, nameTok);
     }
 
-    // ── Sentencias ───────────────────────────────────────────────
     parseStatement(): any {
         const start = this.peek();
         if (this.match('keyword', 'if')) return this.parseIf(start);
@@ -691,18 +677,16 @@ export class Parser {
         if (t0.kind === 'keyword' && BUILTIN_TYPES.includes(t0.lexeme)) {
             const after = this.skipArraySuffix(this.pos + 1);
             if (this.tokens[after]?.kind === 'identifier') return true;
-            return true;   // builtins también son tipo por sí solos (maneja errores después)
+            return true;
         }
         if (t0.kind === 'identifier' && t1?.kind === 'lbrack' && t2?.kind === 'rbrack') return true;
 
-        // `Point p`, `Point[5] p`, `Point[5][10] p`, `Point[] p`
         if (t0.kind === 'identifier') {
             const after = this.skipArraySuffix(this.pos + 1);
             if (this.tokens[after]?.kind === 'identifier') return true;
             if (t1?.kind === 'identifier') return true;
         }
 
-        // `ns::Point p`, `ns::Point[5] p`
         if (t0.kind === 'identifier' && t1?.kind === 'operator' && t1.lexeme === '::') {
             let i = this.pos + 1;
             while (this.tokens[i]?.kind === 'operator' && this.tokens[i].lexeme === '::' &&
@@ -713,7 +697,6 @@ export class Parser {
             if (this.tokens[after]?.kind === 'identifier') return true;
         }
 
-        // `Box<int> x`, `Box<int>[5] x`
         if (t0.kind === 'identifier' && t1?.kind === 'operator' && t1.lexeme === '<') {
             const after = this.scanGenericClose(this.pos + 1);
             if (after !== null) {
@@ -722,7 +705,6 @@ export class Parser {
             }
         }
 
-        // `ns::Box<int> x`, `ns::Box<int>[5] x`
         if (t0.kind === 'identifier' && t1?.kind === 'operator' && t1.lexeme === '::') {
             let i = this.pos + 1;
             while (this.tokens[i]?.kind === 'operator' && this.tokens[i].lexeme === '::' &&
@@ -789,8 +771,6 @@ export class Parser {
             const args = this.parseTypeArgs();
             typeName += '<' + args.join(',') + '>';
         }
-        // Acepta `[]` (dinámico) y `[N]` (fijo). `[N]` registra el tamaño
-        // en el frame actual y lo reduce a `[]` para el sistema de tipos.
         while (this.check('lbrack')) {
             const a1 = this.tokens[this.pos + 1];
             const a2 = this.tokens[this.pos + 2];
@@ -935,7 +915,6 @@ export class Parser {
         return stmts;
     }
 
-    // ── Expresiones ──────────────────────────────────────────────
     parseExpression(): any { return this.parseAssignment(); }
 
     isLValue(node: any) {
@@ -1151,22 +1130,22 @@ export class Parser {
         const start = this.peek();
 
         if (this.match('lbraken', '{')) {
-    const fields: { name: string; value: any }[] = [];
-    if (!this.check('rbraken')) {
-        do {
-            if (this.check('rbraken')) break;                // tolera coma final
-            const nameTok = this.consume('identifier', undefined,
-                'Se esperaba nombre del campo del struct literal');
-            this.consume('operator', '=', 
-                "Se esperaba '=' después del nombre del campo");
-            const value = this.parseExpression();
-            fields.push({ name: nameTok.lexeme, value });
-        } while (this.match('comma'));
-    }
-    this.consume('rbraken', '}', "Se esperaba '}' al cerrar el struct literal");
-    return this.at({ kind: 'StructLiteral', fields }, start);
-}
-// if (this.check('number')) {
+            const fields: { name: string; value: any }[] = [];
+            if (!this.check('rbraken')) {
+                do {
+                    if (this.check('rbraken')) break;
+                    const nameTok = this.consume('identifier', undefined,
+                        'Se esperaba nombre del campo del struct literal');
+                    this.consume('operator', '=',
+                        "Se esperaba '=' después del nombre del campo");
+                    const value = this.parseExpression();
+                    fields.push({ name: nameTok.lexeme, value });
+                } while (this.match('comma'));
+            }
+            this.consume('rbraken', '}', "Se esperaba '}' al cerrar el struct literal");
+            return this.at({ kind: 'StructLiteral', fields }, start);
+        }
+
         if (this.match('keyword', 'this')) return this.at({ kind: 'ThisExpr' }, start);
 
         if (this.match('keyword', 'super')) {
@@ -1185,15 +1164,12 @@ export class Parser {
             if (typeTok.kind === 'keyword' && typeTok.lexeme === 'fn') {
                 typeName = this.parseTypeName();
             } else if (typeTok.kind === 'keyword' && BUILTIN_TYPES.includes(typeTok.lexeme)) {
-                // Para builtins NO consumimos `[N]` aquí; el bloque
-                // `if (this.check('lbrack'))` de más abajo los procesa.
                 typeName = this.advance().lexeme;
             } else if (typeTok.kind === 'identifier') {
                 typeName = this.advance().lexeme;
                 while (this.match('operator', '::')) {
                     typeName += '::' + this.consume('identifier', undefined, 'Se esperaba un nombre tras ::').lexeme;
                 }
-                // new Box<int>(...)
                 if (this.check('operator', '<')) {
                     const args = this.parseTypeArgs();
                     typeName += '<' + args.join(',') + '>';
@@ -1232,7 +1208,7 @@ export class Parser {
 
         if (this.check('number')) {
             const t = this.advance();
-            const lex = t.lexeme.replace(/_/g, '');   // ← limpiar '_' antes de parsear
+            const lex = t.lexeme.replace(/_/g, '');
             let value: number | bigint;
             if (lex.includes('.') || lex.includes('e') || lex.includes('E')) {
                 value = parseFloat(lex);
@@ -1282,7 +1258,6 @@ export class Parser {
             return this.at({ kind: 'ArrayLiteral', elements }, start);
         }
 
-        // Lambda
         if (this.check('lparen')) {
             const save = this.pos;
             this.advance();
@@ -1304,7 +1279,6 @@ export class Parser {
                     this.consume('rparen', ')', "Se esperaba ')'");
                     if (this.match('operator', '=>')) looksLikeLambda = true;
                 } catch (e) {
-                    // fall through
                 }
             }
 
@@ -1345,11 +1319,3 @@ export class Parser {
         throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Expresión inesperada: '${tok.lexeme}' (${tok.kind})`);
     }
 }
-
-
-/*
-
-let isUnsigned = false;
-let isFloat32 = false;
-if (this.check('identifier') && this.peek().lexeme === 'u') {
-*/

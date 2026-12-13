@@ -1,6 +1,5 @@
 // semantic.ts
 import { SemanticError } from './error.ts';
-//fileScope.define('exists',
 const NUMERIC_TYPES = new Set(['int', 'int64', 'float', 'double', 'char', 'uint8', 'uint16', 'uint32', 'uint64']);
 const INTEGER_TYPES = new Set(['int', 'int64', 'char', 'uint8', 'uint16', 'uint32', 'uint64']);
 const BUILTIN_TYPES_NO_VOID = new Set(['int', 'int64', 'string', 'char', 'float', 'double', 'bool', 'uint8', 'uint16', 'uint32', 'uint64']);
@@ -84,14 +83,9 @@ export class SemanticAnalyzer {
         this.usingAliases = new Map();
         this.usingWildcards = [];
 
-        // ── Estado de genéricos ────────────────────────
-        /** "Box<int>" -> ClassSymbol especializado. */
         this.specializedClasses = new Map();
-        /** Cola FIFO de ClassSymbols pendientes de análisis. */
         this.pendingSpecializations = [];
-        /** AST nodes sintéticos (ya con tipos sustituidos) para el codegen. */
         this.specializedAstNodes = [];
-        /** Map<T, type> mientras analizamos el cuerpo de una plantilla. */
         this.currentTypeParams = null;
     }
 
@@ -102,10 +96,6 @@ export class SemanticAnalyzer {
             this.errors.push(new SemanticError(msg));
         }
     }
-
-    // ═════════════════════════════════════════════════════════════
-    //  Helpers de genéricos
-    // ═════════════════════════════════════════════════════════════
 
     splitTypeArgs(s) {
         const parts = [];
@@ -181,7 +171,7 @@ export class SemanticAnalyzer {
                 key === 'type' ||
                 key === 'returnType' ||
                 key === 'targetType' ||
-                key === '_targetType' ||      // NUEVO: struct literal en genéricos
+                key === '_targetType' ||
                 key === 'elementType' ||
                 key === 'className'
             )) {
@@ -201,7 +191,6 @@ export class SemanticAnalyzer {
             }
         }
 
-        // extends Base<T>
         if (out.base && typeof out.base === 'object' && typeof out.base.name === 'string') {
             out.base = { ...out.base, name: this.substituteType(out.base.name, bindings) };
         }
@@ -213,9 +202,6 @@ export class SemanticAnalyzer {
         return out;
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  Overload helpers
-    // ═════════════════════════════════════════════════════════════
     methodSig(name, paramCount, paramTypes) {
         return `${name}#${paramCount}#${paramTypes.join(',')}`;
     }
@@ -253,8 +239,8 @@ export class SemanticAnalyzer {
         }
         return null;
     }
-
-    resolveOverload(candidates, argTypes) {
+// analyzeCall
+    resolveOverload(candidates, argTypes, argNodes = null) {
         const matching = candidates.filter(c => {
             if (c.member.isVariadic) return true;
             if (c.member.paramCount !== argTypes.length) return false;
@@ -263,7 +249,8 @@ export class SemanticAnalyzer {
                 if (at === 'error' || at === 'any') continue;
                 const pt = c.member.paramTypes[i] || 'any';
                 if (pt === 'any') continue;
-                if (!this.canAssignType(pt, at)) return false;
+                const node = argNodes ? argNodes[i] : null;
+                if (!this.canAssignType(pt, at, node)) return false;
             }
             return true;
         });
@@ -295,8 +282,8 @@ export class SemanticAnalyzer {
             }
         }
     }
-
-    canAssignType(targetType, sourceType) {
+// resolveOverload(candidates, argTypes, argNodes = null) {
+    canAssignType(targetType, sourceType, sourceNode = null) {
         if (targetType === 'any' || sourceType === 'any') return true;
         if (targetType === 'error' || sourceType === 'error') return true;
         if (sourceType === 'null') return true;
@@ -345,6 +332,33 @@ export class SemanticAnalyzer {
         if (ti && si) {
             if (ti.isFloat) return true;
             if (si.isFloat) return false;
+
+            if (sourceNode && sourceNode.kind === 'NumberLiteral' && sourceNode.value !== undefined) {
+                const raw = sourceNode.value;
+                if (typeof raw === 'bigint') {
+                    if (ti.signed) {
+                        const min = -(2n ** BigInt(ti.bits - 1));
+                        const max = (2n ** BigInt(ti.bits - 1)) - 1n;
+                        if (raw >= min && raw <= max) return true;
+                    } else {
+                        const max = (2n ** BigInt(ti.bits)) - 1n;
+                        if (raw >= 0n && raw <= max) return true;
+                    }
+                    return false;
+                }
+                if (typeof raw === 'number' && Number.isFinite(raw) && Number.isInteger(raw)) {
+                    if (ti.signed) {
+                        const min = -(2 ** (ti.bits - 1));
+                        const max = (2 ** (ti.bits - 1)) - 1;
+                        if (raw >= min && raw <= max) return true;
+                    } else {
+                        const max = (2 ** ti.bits) - 1;
+                        if (raw >= 0 && raw <= max) return true;
+                    }
+                    return false;
+                }
+            }
+
             if (ti.bits < si.bits) return false;
             if (si.signed && !ti.signed) return false;
             return true;
@@ -448,9 +462,6 @@ export class SemanticAnalyzer {
         return name;
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  Monomorfización
-    // ═════════════════════════════════════════════════════════════
     finalizeSpecializedSignatures(sym) {
         if (!sym || sym._signaturesDone) return;
         sym._signaturesDone = true;
@@ -571,9 +582,6 @@ export class SemanticAnalyzer {
         return this.specializedAstNodes;
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  seedBuiltins
-    // ═════════════════════════════════════════════════════════════
     seedBuiltins() {
         const method = (returnType, paramTypes) => ({
             kind: 'MethodDecl', visibility: 'public', isStatic: true, isVirtual: false,
@@ -669,11 +677,79 @@ export class SemanticAnalyzer {
         this.globalScope.define('File', cls('File', fileScope));
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  analyze
-    // ═════════════════════════════════════════════════════════════
+    wrapTopLevelDecls() {
+        const members = [];
+        const rest = [];
+        for (const node of this.ast.body) {
+            if (node.kind === 'MethodDecl') {
+                node.isStatic = true;
+                if (!node.visibility) node.visibility = 'public';
+                members.push(node);
+            } else if (node.kind === 'FieldDecl') {
+                node.isStatic = true;
+                if (!node.visibility) node.visibility = 'public';
+                members.push(node);
+            } else if (node.kind === 'VarDecl') {
+                members.push({
+                    kind: 'FieldDecl',
+                    name: node.name,
+                    type: node.type,
+                    value: node.value,
+                    isConst: node.isConst || false,
+                    isStatic: true,
+                    visibility: 'public',
+                    line: node.line,
+                    column: node.column,
+                    _sourceFile: node._sourceFile,
+                });
+            } else {
+                rest.push(node);
+            }
+        }
+        if (members.length === 0) return;
+
+        const existing = rest.find(n => n.kind === 'ClassDecl' && n.name === 'Global');
+        if (existing) {
+            for (const m of members) {
+                m.isStatic = true;
+                if (!m.visibility) m.visibility = 'public';
+                existing.members.push(m);
+            }
+            this.ast.body = rest;
+            return;
+        }
+
+        this.ast.body = [
+            {
+                kind: 'ClassDecl',
+                name: 'Global',
+                isInterface: false,
+                isAbstract: false,
+                isStruct: false,
+                isFinal: true,
+                typeParams: [],
+                base: null,
+                members,
+                line: members[0].line,
+                column: members[0].column,
+                _sourceFile: members[0]._sourceFile,
+                _synthetic: true,
+            },
+            ...rest,
+        ];
+    }
+
+    lookupGlobalClassMember(name) {
+        const g = this.globalScope.lookupCurrent('Global');
+        if (!g || g.kind !== 'ClassDecl' || !g.scope) return null;
+        const m = g.scope.lookupCurrent(name);
+        if (!m) return null;
+        return { member: m, owner: g };
+    }
+
     analyze() {
         this.seedBuiltins();
+        this.wrapTopLevelDecls();
         this.collectUsings(this.ast.body);
         this.registerScopes(this.ast.body, this.globalScope);
 
@@ -742,9 +818,6 @@ export class SemanticAnalyzer {
         return true;
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  registerScopes
-    // ═════════════════════════════════════════════════════════════
     registerScopes(nodes, scope) {
         for (const node of nodes) {
             if (node.kind === 'NamespaceDecl') {
@@ -833,9 +906,6 @@ export class SemanticAnalyzer {
         }
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  verifyEntryPoint
-    // ═════════════════════════════════════════════════════════════
     verifyEntryPoint() {
         for (const [, sym] of this.globalScope.symbols) {
             if (sym.kind === 'ClassDecl' && sym.scope && !sym.isBuiltin && !sym.isGeneric) {
@@ -937,12 +1007,20 @@ export class SemanticAnalyzer {
                 if (classSym.scope.lookupCurrent(member.name)) {
                     this.pushError(`El campo '${member.name}' ya está declarado en '${classSym.name}'.`, member);
                 } else {
+                    let fieldType = member.type || 'any';
+                    if (fieldType === 'auto') {
+                        this.pushError(
+                            `'auto' no está soportado en campos de clase. Declara el tipo explícitamente en '${classSym.name}.${member.name}'.`,
+                            member,
+                        );
+                        fieldType = 'any';
+                    }
                     classSym.scope.define(member.name, {
                         kind: 'FieldDecl',
                         visibility: member.visibility || 'private',
                         isStatic: member.isStatic || false,
                         isConst: member.isConst || false,
-                        type: member.type || 'any'
+                        type: fieldType,
                     });
                 }
             } else if (member.kind === 'ConstructorDecl') {
@@ -1114,9 +1192,6 @@ export class SemanticAnalyzer {
         return `el ámbito global`;
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  visitNode
-    // ═════════════════════════════════════════════════════════════
     visitNode(node) {
         if (!node) return null;
         switch (node.kind) {
@@ -1177,8 +1252,6 @@ export class SemanticAnalyzer {
             case 'NullLiteral':  return 'null';
             case 'StringLiteral':return 'string';
             case 'BooleanLiteral': return 'bool';
-            // NUEVO: struct literal — si ya tiene _targetType validado, devolverlo;
-            // si no, es un error: no hay tipo contextual para inferirlo.
             case 'StructLiteral':
                 if (node._targetType) return node._targetType;
                 this.pushError(
@@ -1208,15 +1281,6 @@ export class SemanticAnalyzer {
         }
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  NUEVO: struct literals
-    // ═════════════════════════════════════════════════════════════
-
-    /**
-     * Visita `node` con un tipo objetivo esperado. Si `node` es un struct
-     * literal sin `_targetType`, lo valida contra `targetType` (que debe ser
-     * un `struct`) y devuelve `targetType`. Si no, delega a `visitNode`.
-     */
     visitExprWithTarget(node, targetType) {
         if (node && node.kind === 'StructLiteral' && !node._targetType
             && targetType && targetType !== 'void' && targetType !== 'any') {
@@ -1226,13 +1290,6 @@ export class SemanticAnalyzer {
         return this.visitNode(node);
     }
 
-    /**
-     * Valida un struct literal contra su tipo objetivo.
-     * - Exige que `targetType` sea un `struct` (no clase con `new`).
-     * - Verifica que cada campo exista y sea asignable.
-     * - Soporta struct literales anidados recursivamente.
-     * - Persiste `node._targetType` para el codegen.
-     */
     validateStructLiteral(node, targetType) {
         if (node._targetType) return true;
         node._targetType = targetType;
@@ -1269,7 +1326,6 @@ export class SemanticAnalyzer {
                 continue;
             }
 
-            // Nested struct literal
             if (f.value.kind === 'StructLiteral' && !f.value._targetType) {
                 this.validateStructLiteral(f.value, found.member.type);
                 continue;
@@ -1286,11 +1342,6 @@ export class SemanticAnalyzer {
         return true;
     }
 
-    /**
-     * Segundo pase para `Call`/`NewExpr`/`SuperCall`: después de resolver
-     * el overload, asigna `_targetType` a los struct literals de args y los
-     * valida. Los índices están marcados en `structLitIndices`.
-     */
     resolveStructLiteralArgs(args, paramTypes, structLitIndices) {
         for (const i of structLitIndices) {
             const pt = paramTypes[i];
@@ -1306,32 +1357,18 @@ export class SemanticAnalyzer {
         }
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  Field init
-    // ═════════════════════════════════════════════════════════════
     analyzeFieldDecl(node) { return node.type || 'any'; }
 
     analyzeFieldInit(node) {
         if (!node.value) return;
         const sym = this.currentScope.lookupCurrent(node.name);
-        let declaredType = sym ? sym.type : (node.type || 'any');
-
-        // NUEVO: struct literal
+        const declaredType = sym ? sym.type : (node.type || 'any');
         const valueType = this.visitExprWithTarget(node.value, declaredType);
-
-        if (declaredType === 'auto') {
-            declaredType = (valueType === 'error') ? 'any' : valueType;
-            if (sym) sym.type = declaredType;
-            return;
-        }
-        if (valueType && valueType !== 'error' && !this.canAssignType(declaredType, valueType)) {
+        if (valueType && valueType !== 'error' && !this.canAssignType(declaredType, valueType, node.value)) {
             this.pushError(`No se puede inicializar el campo '${node.name}' de tipo '${declaredType}' con un valor de tipo '${valueType}'.`, node);
         }
     }
-
-    // ═════════════════════════════════════════════════════════════
-    //  Method / Constructor / Destructor bodies
-    // ═════════════════════════════════════════════════════════════
+// analyzeVarDecl
     analyzeMethodBody(node) {
         const methodScope = new Scope(this.currentScope, 'method');
         const previousScope = this.currentScope;
@@ -1431,9 +1468,6 @@ export class SemanticAnalyzer {
         }
     }
 
-    // ═════════════════════════════════════════════════════════════
-    //  VarDecl
-    // ═════════════════════════════════════════════════════════════
     analyzeVarDecl(node) {
         const name = node.name;
         if (this.currentScope.lookupCurrent(name)) {
@@ -1443,24 +1477,12 @@ export class SemanticAnalyzer {
         let declaredType = node.type || 'any';
 
         if (declaredType === 'auto') {
-            if (!node.value) {
-                this.pushError(`La variable '${name}' declarada con 'auto' requiere un inicializador.`, node);
-                this.currentScope.define(name, { kind: 'VarDecl', type: 'any', isConst: node.isConst || false });
-                return 'any';
-            }
-            // NUEVO: struct literal con auto no puede inferir tipo
-            if (node.value.kind === 'StructLiteral' && !node.value._targetType) {
-                this.pushError(
-                    `No se puede inferir el tipo de '${name}' con 'auto' desde un struct literal. Declara el tipo explícitamente.`,
-                    node,
-                );
-                this.currentScope.define(name, { kind: 'VarDecl', type: 'any', isConst: node.isConst || false });
-                return 'any';
-            }
-            const valueType = this.visitNode(node.value);
-            declaredType = (valueType === 'error') ? 'any' : valueType;
-            this.currentScope.define(name, { kind: 'VarDecl', type: declaredType, isConst: node.isConst || false });
-            return declaredType;
+            this.pushError(
+                `La palabra clave 'auto' no está soportada. Declara el tipo explícitamente en '${name}'.`,
+                node,
+            );
+            this.currentScope.define(name, { kind: 'VarDecl', type: 'any', isConst: node.isConst || false });
+            return 'any';
         }
 
         if (this.parseGenericType(declaredType)) {
@@ -1500,18 +1522,14 @@ export class SemanticAnalyzer {
         }
 
         if (node.value) {
-            // NUEVO: struct literal con target type
             const valueType = this.visitExprWithTarget(node.value, declaredType);
-            if (valueType && valueType !== 'error' && !this.canAssignType(declaredType, valueType)) {
+            if (valueType && valueType !== 'error' && !this.canAssignType(declaredType, valueType, node.value)) {
                 this.pushError(`No se puede inicializar '${name}' de tipo '${declaredType}' con un valor de tipo '${valueType}'.`, node);
             }
         }
         return declaredType;
     }
-
-    // ═════════════════════════════════════════════════════════════
-    //  Control de flujo
-    // ═════════════════════════════════════════════════════════════
+// analyzeAssignment(node) {
     analyzeIf(node) {
         for (const branch of node.branches) {
             const condType = this.visitNode(branch.condition);
@@ -1632,7 +1650,6 @@ export class SemanticAnalyzer {
             return null;
         }
 
-        // NUEVO: struct literal en return con target type = returnType
         let exprType = null;
         if (node.expr) {
             exprType = this.visitExprWithTarget(node.expr, method.returnType);
@@ -1656,7 +1673,7 @@ export class SemanticAnalyzer {
         } else {
             if (!node.expr) {
                 this.pushError(`El método '${method.name}' debe retornar un valor de tipo '${method.returnType}'.`, node);
-            } else if (exprType !== 'error' && !this.canAssignType(method.returnType, exprType)) {
+            } else if (exprType !== 'error' && !this.canAssignType(method.returnType, exprType, node.expr)) {
                 this.pushError(`El método '${method.name}' debe retornar '${method.returnType}', pero se retornó '${exprType}'.`, node);
             }
         }
@@ -1683,6 +1700,19 @@ export class SemanticAnalyzer {
                     return found.member.type || 'any';
                 }
             }
+
+            const globalFound = this.lookupGlobalClassMember(target.name);
+            if (globalFound) {
+                if (globalFound.member.isConst) {
+                    this.pushError(`No se puede modificar el campo 'const' '${target.name}'.`, target);
+                    return 'error';
+                }
+                target._resolvedStaticField = {
+                    className: globalFound.owner.name,
+                    fieldName: target.name,
+                };
+                return globalFound.member.type || 'any';
+            }
             this.pushError(`'${target.name}' no ha sido declarado.`, target);
             return 'error';
         }
@@ -1704,21 +1734,23 @@ export class SemanticAnalyzer {
         return 'error';
     }
 
+
+// analyzeIdentifierUse
+
     analyzeAssignment(node) {
         if (!this.checkConstWrite(node.target, node.target)) return 'error';
         const targetType = this.resolveLValueType(node.target);
         if (targetType === 'error') { this.visitNode(node.expr); return 'error'; }
 
-        // NUEVO: struct literal con target type = targetType
         const valueType = this.visitExprWithTarget(node.expr, targetType);
 
-        if (valueType && valueType !== 'error' && !this.canAssignType(targetType, valueType)) {
+        if (valueType && valueType !== 'error' && !this.canAssignType(targetType, valueType, node.expr)) {
             this.pushError(`No se puede asignar '${valueType}' a un lvalue de tipo '${targetType}'.`, node.target);
             return 'error';
         }
         return targetType;
     }
-
+// analyzeReturn
     analyzeCompoundAssignment(node) {
         if (!this.checkConstWrite(node.target, node.target)) return 'error';
         const targetType = this.resolveLValueType(node.target);
@@ -1787,7 +1819,6 @@ export class SemanticAnalyzer {
         }
         this.currentMethod.superCallSeen = true;
 
-        // NUEVO: two-pass para struct literals en args
         const structLitIndices: number[] = [];
         const argTypes = node.args.map((a, i) => {
             if (a.kind === 'StructLiteral' && !a._targetType) {
@@ -1804,7 +1835,7 @@ export class SemanticAnalyzer {
                 candidates.push({ member, owner: baseSym });
             }
         }
-        const resolved = this.resolveOverload(candidates, argTypes);
+        const resolved = this.resolveOverload(candidates, argTypes, node.args);
         if (resolved.status !== 'ok') {
             this.pushError(`La clase base '${baseSym.name}' no tiene un constructor compatible con (${argTypes.join(', ')})${resolved.status === 'ambiguous' ? ' — llamada ambigua' : ''}.`, node);
             return 'void';
@@ -1813,7 +1844,6 @@ export class SemanticAnalyzer {
             this.pushError(`El constructor de '${baseSym.name}' es '${resolved.candidate.member.visibility}' y no es accesible desde ${this.describeContext()}.`, node);
             return 'void';
         }
-        // Segundo pase: struct literals
         if (structLitIndices.length > 0) {
             this.resolveStructLiteralArgs(node.args, resolved.candidate.member.paramTypes, structLitIndices);
         }
@@ -1855,6 +1885,17 @@ export class SemanticAnalyzer {
                     return null;
                 }
             }
+            const globalFound = this.lookupGlobalClassMember(objectExpr.name);
+            if (globalFound && globalFound.member.kind === 'FieldDecl') {
+                const typeName = globalFound.member.type || 'any';
+                if (typeName && typeName !== 'any' && typeName !== 'error' && typeName !== 'auto') {
+                    const classSym = this.lookupClassByFullName(this.resolveTypeName(typeName));
+                    if (classSym && classSym.kind === 'ClassDecl') {
+                        return { className: classSym.name, sym: classSym };
+                    }
+                }
+                return null;
+            }
         }
 
         let objType = null;
@@ -1880,7 +1921,7 @@ export class SemanticAnalyzer {
         if (!classSym || classSym.kind !== 'ClassDecl') return null;
         return { className: objType, sym: classSym };
     }
-
+// analyzeReturn
     analyzeMemberAccess(node) {
         if (node.property === 'length') {
             const objType = this.visitNode(node.object);
@@ -1950,7 +1991,6 @@ export class SemanticAnalyzer {
             return this.analyzeImportDirective(args, node);
         }
 
-        // NUEVO: struct literals como args → tratar como 'any' en el primer pase
         const structLitIndices: number[] = [];
         const argTypes = args.map((a, i) => {
             if (a.kind === 'StructLiteral' && !a._targetType) {
@@ -2016,13 +2056,19 @@ export class SemanticAnalyzer {
             if (globalFn && globalFn.kind === 'MethodDecl') {
                 candidates.push({ member: globalFn, owner: null });
             }
+            const globalClassSym = this.globalScope.lookupCurrent('Global');
+            if (globalClassSym && globalClassSym.kind === 'ClassDecl' && globalClassSym.scope) {
+                for (const c of this.lookupMethods(globalClassSym, callee.name)) {
+                    if (!candidates.some(x => x.member === c.member)) candidates.push(c);
+                }
+            }
 
             if (candidates.length === 0) {
                 this.pushError(`Llamada a '${callee.name}()' no declarada.`, callee);
                 return 'error';
             }
 
-            const resolved = this.resolveOverload(candidates, argTypes);
+            const resolved = this.resolveOverload(candidates, argTypes, args);
             if (resolved.status === 'not-found') {
                 this.pushError(`No hay sobrecarga de '${callee.name}' compatible con (${argTypes.join(', ')}).`, node);
                 return 'error';
@@ -2065,7 +2111,7 @@ export class SemanticAnalyzer {
                 this.pushError(`La clase '${objClass.className}' no tiene un método '${callee.property}()'.`, callee);
                 return 'error';
             }
-            const resolved = this.resolveOverload(candidates, argTypes);
+            const resolved = this.resolveOverload(candidates, argTypes, args);
             if (resolved.status === 'not-found') {
                 this.pushError(`No hay sobrecarga de '${callee.property}' compatible con (${argTypes.join(', ')}).`, node);
                 return 'error';
@@ -2175,7 +2221,6 @@ export class SemanticAnalyzer {
 
         node._resolvedClassName = classSym.name;
 
-        // NUEVO: two-pass para struct literals en args
         const structLitIndices: number[] = [];
         const argTypes = (node.args || []).map((a, i) => {
             if (a.kind === 'StructLiteral' && !a._targetType) {
@@ -2206,7 +2251,7 @@ export class SemanticAnalyzer {
                 candidates.push({ member, owner: classSym });
             }
         }
-        const resolved = this.resolveOverload(candidates, argTypes);
+        const resolved = this.resolveOverload(candidates, argTypes, node.args);
         if (resolved.status !== 'ok') {
             this.pushError(`La clase '${rawName}' no tiene un constructor compatible con (${argTypes.join(', ')})${resolved.status === 'ambiguous' ? ' — llamada ambigua' : ''}.`, node);
             return 'error';
@@ -2366,7 +2411,10 @@ export class SemanticAnalyzer {
                 this.pushError(`Operador '${node.op}' requiere un operando numérico, se obtuvo '${operandType}'.`, node);
                 return 'error';
             }
-            if (node.op === '-' && operandType === 'uint64') return 'int64';
+            if (node.op === '-' && isUnsigned(operandType)) {
+                const info = numInfo(operandType);
+                return info.bits <= 16 ? 'int' : 'int64';
+            }
             return operandType;
         }
         return operandType;
@@ -2399,13 +2447,35 @@ export class SemanticAnalyzer {
         const fromType = this.visitNode(node.expr);
         const toType = node.targetType;
         if (fromType === 'error') return 'error';
-        if (isNumeric(fromType) && isNumeric(toType)) return toType;
+        if (isNumeric(fromType) && isNumeric(toType)) {
+            // Warning opcional: literal fuera de rango
+            if (node.expr.kind === 'NumberLiteral' && node.expr.value !== undefined) {
+                const ti = numInfo(toType);
+                if (ti && !ti.isFloat) {
+                    const raw = node.expr.value;
+                    const v = typeof raw === 'bigint' ? raw : BigInt(Math.trunc(raw));
+                    let fits = false;
+                    if (ti.signed) {
+                        const min = -(2n ** BigInt(ti.bits - 1));
+                        const max = (2n ** BigInt(ti.bits - 1)) - 1n;
+                        fits = v >= min && v <= max;
+                    } else {
+                        const max = (2n ** BigInt(ti.bits)) - 1n;
+                        fits = v >= 0n && v <= max;
+                    }
+                    if (!fits) {
+                        console.warn(`[Warning] [${node.line}:${node.column}] Literal ${raw} no cabe en '${toType}'; se truncará en runtime.`);
+                    }
+                }
+            }
+            return toType;
+        }
         const reinterp = (t) => t === 'ptr' || t === 'string' || t === 'int';
         if (reinterp(fromType) && reinterp(toType)) return toType;
         this.pushError(`Cast '${fromType} as ${toType}' inválido.`, node);
         return 'error';
     }
-
+// const globalFound = this.lookupGlobalClassMember(name);
     containsThis(node) {
         if (!node || typeof node !== 'object') return false;
         if (Array.isArray(node)) return node.some(c => this.containsThis(c));
@@ -2515,6 +2585,9 @@ export class SemanticAnalyzer {
                 if (found) continue;
             }
 
+            const globalFound = this.lookupGlobalClassMember(name);
+            if (globalFound) continue;
+
             const globalSym = this.resolveQualified([name]) || this.resolveQualifiedFrom(this.globalScope, [name]);
             if (globalSym) continue;
 
@@ -2597,6 +2670,16 @@ export class SemanticAnalyzer {
             }
         }
 
+        const globalFound = this.lookupGlobalClassMember(name);
+        if (globalFound) {
+            if (globalFound.member.kind === 'MethodDecl' && globalFound.member.isStatic && globalFound.member.hasBody) {
+                node._resolvedStaticFn = { className: globalFound.owner.name, methodName: name };
+                return `fn(${globalFound.member.paramTypes.join(',')})->${globalFound.member.returnType}`;
+            }
+            node._resolvedStaticField = { className: globalFound.owner.name, fieldName: name };
+            return globalFound.member.type || 'any';
+        }
+// resolveOverload
         let resolvedParts = [name];
         if (!name.includes('::')) {
             for (const ns of this.usingWildcards) {
@@ -2623,7 +2706,7 @@ export class SemanticAnalyzer {
             }
             return sym.type || 'any';
         }
-
+// canAssignType(targetType, sourceType, sourceNode = null) {
         for (const [, clsSym] of this.globalScope.symbols) {
             if (clsSym.kind === 'ClassDecl' && clsSym.scope && !clsSym.isBuiltin) {
                 const methods = this.lookupMethods(clsSym, name);
