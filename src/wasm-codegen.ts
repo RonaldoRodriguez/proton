@@ -486,6 +486,21 @@ export class WasmCodeGen {
         const isF32 = (x: string) => x === 'float';
         const isF64 = (x: string) => x === 'double';
         const isI64 = (x: string) => x === 'int64' || x === 'uint64';
+        const isU8 = (x: string) => x === 'uint8' || x === 'byte'; // ajusta según tus alias
+
+        if (isU8(t)) {
+            if (isF32(f)) {
+                if (this.isUnsignedType(t)) b.i32TruncF32U(); else b.i32TruncF32S();
+            } else if (isF64(f)) {
+                if (this.isUnsignedType(t)) b.i32TruncF64U(); else b.i32TruncF64S();
+            } else if (isI64(f)) {
+                b.i32WrapI64();
+            }
+            // Si f ya es i32/int/uint/bool/etc., no hace falta convertir a i32 antes.
+            b.i32Const(255);
+            b.i32And();
+            return;
+        }
 
         if (isF32(t)) {
             if (isF32(f)) return;
