@@ -161,7 +161,7 @@ class Main {
 ```csharp
 class Animal {
     string nombre;
-    Animal(string n) { this.nombre = n; }
+    public Animal(string n) { this.nombre = n; }
     virtual string sonido() { return "..."; }
     string presentar() {
         return this.nombre + " dice " + this.sonido();
@@ -169,12 +169,12 @@ class Animal {
 }
 
 class Perro : Animal {
-    Perro(string n) { super(n); }
+    public Perro(string n) { super(n); }
     override string sonido() { return "Guau"; }
 }
 
 class Gato : Animal {
-    Gato(string n) { super(n); }
+    public Gato(string n) { super(n); }
     override string sonido() { return "Miau"; }
 }
 
