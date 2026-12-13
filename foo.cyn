@@ -1,0 +1,19 @@
+int e = 5;
+
+class Foo {
+    public static void main() {
+        System.println(e);          // → global.get $Global$e, imprime "5"
+        e = 10;                     // → global.set $Global$e
+        e++;                        // → global.get/set
+        e += 3;                     // → global.get/set
+    }
+}
+
+void main() {
+    Foo.main();
+    System.println(e); // → 14
+    System.println(b); // → 208
+}
+
+// uint8 b = 20u;                   // ya no da error
+uint8 b = 2000 as uint8;         // semántica OK; codegen trunca a 208 con el fix pendiente
