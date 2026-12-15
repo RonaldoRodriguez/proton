@@ -1,0 +1,9 @@
+namespace Shared;
+
+internal int sharedValue() {
+    return 6;
+}
+
+public int publicValue() {
+    return sharedValue() + helperValue();
+}

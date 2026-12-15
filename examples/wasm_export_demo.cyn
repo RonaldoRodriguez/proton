@@ -1,0 +1,8 @@
+[WasmExport("sum")]
+public int add(int left, int right) {
+    return left + right;
+}
+
+void main() {
+    System.println(add(19, 23));
+}

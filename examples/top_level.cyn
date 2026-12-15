@@ -1,0 +1,6 @@
+include "top_level_library.cyn";
+
+void main() {
+    fn(int, int) -> int sum = add;
+    System.println(apply(19, 23, sum));
+}

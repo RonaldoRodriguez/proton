@@ -1,0 +1,5 @@
+namespace Shared;
+
+internal int helperValue() {
+    return 36;
+}

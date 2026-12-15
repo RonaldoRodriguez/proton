@@ -1,0 +1,51 @@
+namespace Ownership;
+
+class Resource {
+    ~Resource() {
+        System.println("resource dropped");
+    }
+
+    public void use() {
+        System.println("resource in use");
+    }
+}
+
+void returnEarly() {
+    owned Resource returned = new Resource();
+    return;
+}
+
+void main() {
+    owned Resource first = new Resource();
+    owned Resource second = first;
+    second.use();
+    delete second;
+    second = new Resource();
+    second.use();
+    delete second;
+
+    {
+        owned Resource scoped = new Resource();
+        scoped.use();
+    }
+
+    switch (1) {
+        case 1:
+            owned Resource switched = new Resource();
+            break;
+        default:
+            break;
+    }
+
+    int i = 0;
+    while (i < 3) {
+        owned Resource iteration = new Resource();
+        i++;
+        if (i == 2) continue;
+        iteration.use();
+    }
+
+    owned Resource automatic = new Resource();
+    automatic.use();
+    returnEarly();
+}

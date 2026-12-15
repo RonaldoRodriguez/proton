@@ -1,0 +1,8 @@
+include "visibility_core.cyn";
+include "visibility_helpers.cyn";
+
+final class Main {
+    static void main() {
+        System.println(Shared::publicValue());
+    }
+}
