@@ -22,6 +22,8 @@ interface MethodInfo {
     paramCount: number;
     retType: RetWasm;
     retTypeName: string;
+    retTypes: WasmPrim[];
+    retTypeNames: string[];
     paramTypes: string[];
     virtualSlot?: number;
 }
@@ -106,6 +108,7 @@ export class WasmCodeGen {
     curClass: string | null = null;
     curRetType: RetWasm = 'void';
     curRetTypeName: string = 'void';
+    curRetTypeNames: string[] = ['void'];
     locals = new Map<string, { index: number; type: string }>();
     tmpCounter = 0;
     breakStack: string[][] = [];
@@ -697,6 +700,7 @@ export class WasmCodeGen {
                     const fullName = currentNs ? `${currentNs}::${node.name}` : node.name;
                     const paramTypes = node.params.map((p: any) => this.resolveTypeName(p.type || 'any'));
                     const returnTypeName = this.resolveTypeName(node.returnType || 'void');
+                    const returnTypeNames = (node.returnTypes || [node.returnType || 'void']).map((type: string) => this.resolveTypeName(type));
                     const wasmName = `__top_${fullName}$${JSON.stringify(paramTypes)}`;
                     const closureName = `${wasmName}$closure`;
                     const info: TopLevelFunctionInfo = {
@@ -711,6 +715,8 @@ export class WasmCodeGen {
                         paramCount: paramTypes.length,
                         retType: returnTypeName === 'void' ? 'void' : this.wasmType(returnTypeName),
                         retTypeName: returnTypeName,
+                        retTypes: returnTypeNames.filter(type => type !== 'void').map(type => this.wasmType(type) as WasmPrim),
+                        retTypeNames: returnTypeNames,
                         paramTypes,
                     };
                     if (this.topLevelFunctions.has(node)) throw new Error(`WASM: función top-level duplicada '${fullName}'`);
@@ -773,15 +779,15 @@ export class WasmCodeGen {
         const info = this.topLevelFunctions.get(node);
         if (!info) throw new Error(`WASM: función top-level '${node.name}' no registrada`);
         const retType = info.retType;
-        if (!info.isImport && info.retTypeName !== 'void' && !this.guaranteesReturn(node.body)) {
-            throw new Error(`Error Semántico: '${node.name}' declara '${info.retTypeName}' pero no retorna en todas las rutas.`);
+        if (!info.isImport && info.retTypes.length > 0 && !this.guaranteesReturn(node.body)) {
+            throw new Error(`Error Semántico: '${node.name}' no retorna en todas las rutas.`);
         }
 
         const paramTypes = info.paramTypes;
         const paramNames = node.params.map((p: any) => p.name);
         if (!info.isImport) {
-            this.mod.addFunction(info.wasmName, paramTypes.map(t => this.wasmType(t)), retType === 'void' ? null : retType, (b) => {
-                this.setupFn(b, null, retType, info.retTypeName);
+            this.mod.addFunction(info.wasmName, paramTypes.map(t => this.wasmType(t)), info.retTypes, (b) => {
+                this.setupFn(b, null, retType, info.retTypeName, info.retTypeNames);
                 let slot = 0;
                 const structParams: { name: string; type: string; wasmParamIdx: number }[] = [];
                 for (const param of node.params) {
@@ -814,7 +820,7 @@ export class WasmCodeGen {
             }, paramNames);
         }
 
-        this.mod.addFunction(info.closureName, ['i32', ...info.paramTypes.map(t => this.wasmType(t))], retType === 'void' ? null : retType, (b) => {
+        this.mod.addFunction(info.closureName, ['i32', ...info.paramTypes.map(t => this.wasmType(t))], info.retTypes, (b) => {
             for (let i = 0; i < info.paramCount; i++) b.getLocal(i + 1);
             b.callByName(info.wasmName);
         }, ['__env', ...paramNames]);
@@ -1022,6 +1028,7 @@ export class WasmCodeGen {
             } else if (m.kind === 'MethodDecl') {
                 const isStatic = !!m.isStatic;
                 const retTypeStr = this.resolveTypeName(m.returnType || 'void');
+                const retTypeNames = (m.returnTypes || [m.returnType || 'void']).map((type: string) => this.resolveTypeName(type));
                 const pts = m.params.map((p: any) => this.resolveTypeName(p.type));
                 const hasBody = !!m.body;
                 const sig = this.methodSig(m.name, pts);
@@ -1038,6 +1045,8 @@ export class WasmCodeGen {
                     paramCount: pts.length,
                     retType: this.wasmType(retTypeStr),
                     retTypeName: retTypeStr,
+                    retTypes: retTypeNames.filter((type: string) => type !== 'void').map((type: string) => this.wasmType(type) as WasmPrim),
+                    retTypeNames,
                     paramTypes: pts,
                 };
                 ci.methods.set(sig, minfo);
@@ -1048,7 +1057,7 @@ export class WasmCodeGen {
                         m.wasmImport.name,
                         fname,
                         pts,
-                        retTypeStr === 'void' ? [] : [retTypeStr],
+                        retTypeNames,
                     );
                 }
 
@@ -1314,12 +1323,13 @@ export class WasmCodeGen {
             const minfo = info.methods.get(sig);
             if (!minfo) throw new Error(`WASM: method not found for sig ${sig}`);
             const retTypeStr = this.resolveTypeName(m.returnType || 'void');
+            const retTypeNames = minfo.retTypeNames;
             const isStatic = !!m.isStatic;
             const fname = minfo.wasmName;
             const retT = minfo.retType;
 
-            if (retTypeStr !== 'void' && !this.guaranteesReturn(m.body)) {
-                throw new Error(`Error Semántico: '${m.name}' en '${className}' declara '${retTypeStr}' pero no retorna en todas las rutas.`);
+            if (retTypeNames.some(type => type !== 'void') && !this.guaranteesReturn(m.body)) {
+                throw new Error(`Error Semántico: '${m.name}' en '${className}' no retorna en todas las rutas.`);
             }
 
             const paramTypes: any[] = isStatic
@@ -1329,8 +1339,8 @@ export class WasmCodeGen {
                 ? ['__env', ...resolvedParams.map((p: any) => p.name)]
                 : ['this', ...resolvedParams.map((p: any) => p.name)];
 
-            this.mod.addFunction(fname, paramTypes, retT === 'void' ? null : retT, (b) => {
-                this.setupFn(b, className, retT, retTypeStr);
+            this.mod.addFunction(fname, paramTypes, minfo.retTypes, (b) => {
+                this.setupFn(b, className, retT, retTypeStr, minfo.retTypeNames);
                 let slot = 0;
                 if (!isStatic) this.locals.set('this', { index: slot++, type: className });
                 else           this.locals.set('__env', { index: slot++, type: 'int' });
@@ -1427,9 +1437,10 @@ export class WasmCodeGen {
         throw new Error('WASM: no se encontró main');
     }
 // case 'System.wasi.println': case 'System.println': 
-    setupFn(b: FunctionIRBuilder, className: string | null, ret: RetWasm, retTypeName: string) {
+    setupFn(b: FunctionIRBuilder, className: string | null, ret: RetWasm, retTypeName: string, retTypeNames: string[] = [retTypeName]) {
         this.curFn = b; this.curClass = className; this.curRetType = ret;
         this.curRetTypeName = retTypeName;
+        this.curRetTypeNames = retTypeNames;
         this.locals = new Map(); this.tmpCounter = 0;
         this.breakStack = []; this.continueStack = [];
         this.breakAllocStack = [];
@@ -1873,6 +1884,15 @@ export class WasmCodeGen {
             case 'Switch':
                 for (const c of node.cases) for (const s of c.statements) this.collectLocals(s, b);
                 return;
+            case 'MultiVarDecl':
+                for (const declaration of node.declarations) {
+                    const type = this.resolveTypeName(declaration.resolvedType || declaration.type);
+                    if (!this.locals.has(declaration.name)) {
+                        const idx = b.addLocal(declaration.name, this.wasmType(type));
+                        this.locals.set(declaration.name, { index: idx, type });
+                    }
+                }
+                return;
             case 'VarDecl': {
                 if (!this.locals.has(node.name)) {
                     const resolvedT = this.resolveTypeName(node._resolvedOwnedType || node.type);
@@ -2015,6 +2035,7 @@ export class WasmCodeGen {
         const savedClass = this.curClass;
         const savedRet = this.curRetType;
         const savedRetName = this.curRetTypeName;
+        const savedRetNames = this.curRetTypeNames;
         const savedLocals = this.locals;
         const savedTmp = this.tmpCounter;
         const savedBreak = this.breakStack;
@@ -2044,6 +2065,7 @@ export class WasmCodeGen {
         this.curClass = savedClass;
         this.curRetType = savedRet;
         this.curRetTypeName = savedRetName;
+        this.curRetTypeNames = savedRetNames;
         this.locals = savedLocals;
         this.tmpCounter = savedTmp;
         this.breakStack = savedBreak;
@@ -2543,6 +2565,24 @@ export class WasmCodeGen {
             return;
         }
 
+        case 'MultiVarDecl': {
+            this.emitExpr(b, node.value);
+            const returnTypes: string[] = node.value._resolvedReturnTypes;
+            const resultLocals = returnTypes.map((type, index) =>
+                b.addLocal(`__multi_${this.tmpCounter++}_${index}`, this.wasmType(type)),
+            );
+            for (let i = resultLocals.length - 1; i >= 0; i--) b.setLocal(resultLocals[i]);
+            for (let i = node.declarations.length - 1; i >= 0; i--) {
+                const declaration = node.declarations[i];
+                const local = this.locals.get(declaration.name);
+                if (!local) throw new Error(`WASM: destino '${declaration.name}' no reservado`);
+                b.getLocal(resultLocals[i]);
+                this.coerce(b, returnTypes[i], declaration.resolvedType || declaration.type);
+                b.setLocal(local.index);
+            }
+            return;
+        }
+
         case 'ExprStatement': {
             this.emitExpr(b, node.expr);
             if (this.exprProducesValue(node.expr)) b.drop();
@@ -2697,8 +2737,22 @@ export class WasmCodeGen {
         }
 
         case 'Return': {
-            if (node.expr) this.emitExprCoerced(b, node.expr, this.curRetTypeName);
-            this.emitStackCleanup(b); b.return_(); return;
+            if (node.exprs) {
+                if (node.exprs.length !== this.curRetTypeNames.length) {
+                    throw new Error(`WASM: aridad inválida en el retorno múltiple de '${node.name || 'función'}'`);
+                }
+                const returnLocals: number[] = [];
+                for (let i = 0; i < node.exprs.length; i++) {
+                    this.emitExprCoerced(b, node.exprs[i], this.curRetTypeNames[i]);
+                    const local = b.addLocal(`__return_${this.tmpCounter++}`, this.wasmType(this.curRetTypeNames[i]));
+                    returnLocals.push(local);
+                    b.setLocal(local);
+                }
+                this.emitStackCleanup(b);
+                for (const local of returnLocals) b.getLocal(local);
+            } else if (node.expr) this.emitExprCoerced(b, node.expr, this.curRetTypeName);
+            if (!node.exprs) this.emitStackCleanup(b);
+            b.return_(); return;
         }
 
         case 'Delete': {
@@ -3583,7 +3637,7 @@ export class WasmCodeGen {
                             throw new Error(`WASM: slot virtual no asignado para '${objT}.${sigKey}'`);
                         }
                         const wasmParamTypes: WasmPrim[] = ['i32', ...m.paramTypes.map(t => this.toWasmType(t))];
-                        const wasmRetTypes: WasmPrim[] = m.retType === 'void' ? [] : [m.retType as WasmPrim];
+                        const wasmRetTypes = m.retTypes;
                         const typeIdx = this.mod.getTypeIndex(wasmParamTypes as any, wasmRetTypes as any);
 
                         const objTmp = b.addLocal(`__vt_${this.tmpCounter++}`, 'i32');

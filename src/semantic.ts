@@ -76,6 +76,7 @@ export class SemanticAnalyzer {
         this.globalScope = new Scope(null, 'global');
         this.currentScope = this.globalScope;
         this.currentMethod = null;
+        this.multiReturnCallTarget = null;
         this.currentClass = null;
         this.currentSourceFile = '';
         this.errors = [];
@@ -169,6 +170,11 @@ export class SemanticAnalyzer {
             if (key === '_sourceFile') { out[key] = node[key]; continue; }
             const val = node[key];
 
+            if (key === 'returnTypes' && Array.isArray(val)) {
+                out[key] = val.map(type => this.substituteType(type, bindings));
+                continue;
+            }
+
             if (typeof val === 'string' && (
                 key === 'type' ||
                 key === 'returnType' ||
@@ -206,6 +212,23 @@ export class SemanticAnalyzer {
 
     methodSig(name, paramCount, paramTypes) {
         return `${name}#${paramCount}#${paramTypes.join(',')}`;
+    }
+
+    callReturnType(node, returnTypes) {
+        const types = returnTypes && returnTypes.length ? returnTypes : ['void'];
+        if (types.length > 1) {
+            node._resolvedReturnTypes = types;
+            if (types.some(type => type === 'void')) {
+                this.pushError(`Una función no puede incluir 'void' entre sus resultados.`, node);
+                return 'error';
+            }
+            if (this.multiReturnCallTarget !== node) {
+                this.pushError(`La llamada devuelve múltiples resultados y solo puede usarse para inicializar destinos múltiples.`, node);
+                return 'error';
+            }
+            return 'void';
+        }
+        return types[0] || 'void';
     }
 
     lookupMethods(classSym, name) {
@@ -1147,10 +1170,14 @@ export class SemanticAnalyzer {
                     this.currentScope = scope;
                     paramTypes = node.params.map(param => this.resolveTypeName(param.type || 'any'));
                     for (const param of node.params) this.validateTypeAccessibility(param.type || 'any', param);
-                    this.validateTypeAccessibility(node.returnType || 'void', node);
+                    const returnTypes = node.returnTypes || [node.returnType || 'void'];
+                    if (returnTypes.length > 1 && returnTypes.includes('void')) {
+                        this.pushError(`Una firma de retorno múltiple no puede incluir 'void'.`, node);
+                    }
+                    for (const type of returnTypes) this.validateTypeAccessibility(type, node);
                     const exposure = node.visibility || 'private';
                     for (const param of node.params) this.validateExposedTypeAccessibility(param.type || 'any', param, exposure);
-                    this.validateExposedTypeAccessibility(node.returnType || 'void', node, exposure);
+                    for (const type of returnTypes) this.validateExposedTypeAccessibility(type, node, exposure);
                 } finally {
                     this.currentSourceFile = previousSourceFile;
                     this.currentScope = previousScope;
@@ -1167,6 +1194,7 @@ export class SemanticAnalyzer {
                     visibility: node.visibility || 'private',
                     ownerNamespace: this.namespaceForScope(scope),
                     returnType: node.returnType || 'void',
+                    returnTypes: (node.returnTypes || [node.returnType || 'void']).map(type => this.resolveTypeName(type)),
                     isStatic: true,
                     isVirtual: false,
                     hasBody: !!node.body || !!node.isExtern,
@@ -1229,9 +1257,10 @@ export class SemanticAnalyzer {
         }
         if (member.isExtern || member.wasmExport) {
             const supported = new Set(['void', 'int', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'char', 'float', 'double', 'bool', 'string', 'ptr']);
-            for (const type of [...paramTypes, this.resolveTypeName(member.returnType || 'void')]) {
+            for (const type of [...paramTypes, ...(member.returnTypes || [member.returnType || 'void']).map(t => this.resolveTypeName(t))]) {
                 if (!supported.has(type)) this.pushError(`El tipo '${type}' no tiene una representación WASM externa compatible.`, member);
             }
+            if ((member.returnTypes || []).length > 1) this.pushError(`Las funciones WASM importadas/exportadas no admiten todavía resultados múltiples.`, member);
             if (paramTypes.includes('void')) this.pushError(`Un parámetro WASM no puede tener tipo 'void'.`, member);
         }
     }
@@ -1330,6 +1359,7 @@ export class SemanticAnalyzer {
             this.pushError("'main' solo puede recibir cero parámetros o un parámetro 'string[]'.", entryPoint);
         }
         const returnType = this.resolveTypeName(entryPoint.returnType || 'void');
+        if ((entryPoint.returnTypes || []).length > 1) this.pushError(`'main' no puede devolver múltiples resultados.`, entryPoint);
         if (returnType !== 'void' && returnType !== 'int') {
             this.pushError("'main' solo puede retornar 'void' o 'int'.", entryPoint);
         }
@@ -1366,10 +1396,15 @@ export class SemanticAnalyzer {
             if (member.kind === 'MethodDecl') {
                 const resolvedParamTypes = member.params.map(p => this.resolveTypeName(p.type || 'any'));
                 for (const param of member.params) this.validateTypeAccessibility(param.type || 'any', param);
-                this.validateTypeAccessibility(member.returnType || 'void', member);
+                const memberReturnTypes = (member.returnTypes || [member.returnType || 'void'])
+                    .map(type => this.resolveTypeName(type));
+                if (memberReturnTypes.length > 1 && memberReturnTypes.includes('void')) {
+                    this.pushError(`Una firma de retorno múltiple no puede incluir 'void'.`, member);
+                }
+                for (const type of memberReturnTypes) this.validateTypeAccessibility(type, member);
                 const exposedVisibility = this.narrowVisibility(classSym.visibility || 'private', member.visibility || 'private');
                 for (const param of member.params) this.validateExposedTypeAccessibility(param.type || 'any', param, exposedVisibility);
-                this.validateExposedTypeAccessibility(member.returnType || 'void', member, exposedVisibility);
+                for (const type of memberReturnTypes) this.validateExposedTypeAccessibility(type, member, exposedVisibility);
                 const sig = this.methodSig(member.name, member.params.length, resolvedParamTypes);
 
                 const attributes = member.attributes || [];
@@ -1439,11 +1474,12 @@ export class SemanticAnalyzer {
                 }
                 if (member.isExtern || member.wasmExport) {
                     const supported = new Set(['void', 'int', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'char', 'float', 'double', 'bool', 'string', 'ptr']);
-                    for (const type of [...resolvedParamTypes, this.resolveTypeName(member.returnType || 'void')]) {
+                    for (const type of [...resolvedParamTypes, ...memberReturnTypes.map(t => this.resolveTypeName(t))]) {
                         if (!supported.has(type)) {
                             this.pushError(`El tipo '${type}' no tiene una representación WASM externa compatible.`, member);
                         }
                     }
+                    if (memberReturnTypes.length > 1) this.pushError(`Los métodos WASM importados/exportados no admiten todavía resultados múltiples.`, member);
                     if (resolvedParamTypes.includes('void')) {
                         this.pushError(`Un parámetro WASM no puede tener tipo 'void'.`, member);
                     }
@@ -1475,7 +1511,8 @@ export class SemanticAnalyzer {
                 const implicitVirtual = baseIsMethod && baseFound.member.isVirtual;
                 const isVirtual = (member.isVirtual || implicitVirtual || !hasBody) && !member.isStatic;
 
-                if (baseIsMethod && baseFound.member.returnType !== (member.returnType || 'void')) {
+                if (baseIsMethod && JSON.stringify(baseFound.member.returnTypes || [baseFound.member.returnType || 'void']) !==
+                    JSON.stringify(memberReturnTypes)) {
                     this.pushError(`El método '${member.name}' en '${classSym.name}' sobrescribe uno de '${baseFound.owner.name}' pero cambia el tipo de retorno.`, member);
                 }
 
@@ -1483,6 +1520,7 @@ export class SemanticAnalyzer {
                     kind: 'MethodDecl',
                     visibility: member.visibility || 'private',
                     returnType: member.returnType || 'void',
+                    returnTypes: memberReturnTypes.map(type => this.resolveTypeName(type)),
                     isStatic: member.isStatic || false,
                     isVirtual, hasBody,
                     paramCount: member.params.length,
@@ -1711,6 +1749,7 @@ export class SemanticAnalyzer {
             case 'ConstructorDecl': case 'DestructorDecl': return null;
             case 'FieldDecl':    return this.analyzeFieldDecl(node);
             case 'VarDecl':      return this.analyzeVarDecl(node);
+            case 'MultiVarDecl': return this.analyzeMultiVarDecl(node);
             case 'ExprStatement': this.visitNode(node.expr); return null;
             case 'If':           return this.analyzeIf(node);
             case 'While':        return this.analyzeWhile(node);
@@ -1869,7 +1908,12 @@ export class SemanticAnalyzer {
         const prevSwitch = this.switchDepth;
 
         this.currentScope = methodScope;
-        this.currentMethod = { name: node.name, returnType: node.returnType || 'void', isStatic: node.isStatic || false };
+        this.currentMethod = {
+            name: node.name,
+            returnType: node.returnType || 'void',
+            returnTypes: (node.returnTypes || [node.returnType || 'void']).map(type => this.resolveTypeName(type)),
+            isStatic: node.isStatic || false,
+        };
         if (node._sourceFile) this.currentSourceFile = node._sourceFile;
         this.loopDepth = 0;
         this.switchDepth = 0;
@@ -1968,6 +2012,7 @@ export class SemanticAnalyzer {
             this.pushError(`La variable local '${name}' ya ha sido declarada en este ámbito.`, node);
             return node.type || 'any';
         }
+
         const shadowedLocal = this.lookupLocalOnly(name);
         if (shadowedLocal && (shadowedLocal.isOwned || node.isOwned)) {
             this.pushError(`No se puede sombrear '${name}' cuando una de las variables es 'owned'.`, node);
@@ -2077,6 +2122,45 @@ export class SemanticAnalyzer {
             }
         }
         return declaredType;
+    }
+
+    analyzeMultiVarDecl(node) {
+        if (!node.value || node.value.kind !== 'Call') {
+            this.pushError(`Una declaración de destinos múltiples debe inicializarse con una llamada a función.`, node);
+            return null;
+        }
+        const previousTarget = this.multiReturnCallTarget;
+        this.multiReturnCallTarget = node.value;
+        let callType;
+        try { callType = this.visitNode(node.value); }
+        finally { this.multiReturnCallTarget = previousTarget; }
+        const returnTypes = node.value._resolvedReturnTypes;
+        if (!returnTypes || returnTypes.length < 2) {
+            if (callType !== 'error') this.pushError(`La llamada usada en esta declaración no devuelve múltiples resultados.`, node.value);
+            return null;
+        }
+        if (node.declarations.length !== returnTypes.length) {
+            this.pushError(`La llamada devuelve ${returnTypes.length} valores, pero se declararon ${node.declarations.length} destinos.`, node);
+            return null;
+        }
+        const names = new Set();
+        for (let i = 0; i < node.declarations.length; i++) {
+            const declaration = node.declarations[i];
+            if (names.has(declaration.name) || this.currentScope.lookupCurrent(declaration.name)) {
+                this.pushError(`La variable local '${declaration.name}' ya ha sido declarada en este ámbito.`, node);
+                continue;
+            }
+            names.add(declaration.name);
+            const declaredType = declaration.type;
+            this.validateTypeAccessibility(declaredType, node);
+            const actualType = returnTypes[i];
+            declaration.resolvedType = this.resolveTypeName(declaredType);
+            if (declaredType === 'void' || !this.canAssignType(declaredType, actualType)) {
+                this.pushError(`El resultado ${i + 1} tiene tipo '${actualType}' y no se puede asignar a '${declaredType}'.`, node);
+            }
+            this.currentScope.define(declaration.name, { kind: 'VarDecl', name: declaration.name, type: declaration.resolvedType });
+        }
+        return null;
     }
 // analyzeAssignment(node) {
     analyzeIf(node) {
@@ -2218,19 +2302,60 @@ export class SemanticAnalyzer {
             return null;
         }
 
+        const returnTypes = method.returnTypes || [method.returnType || 'void'];
+        if (method.isCtor || method.isDtor) {
+            if (node.exprs) {
+                for (const expr of node.exprs) this.visitNode(expr);
+                const kind = method.isCtor ? 'constructor' : 'destructor';
+                this.pushError(`El ${kind} '${method.name}' no puede retornar valores.`, node);
+            } else if (node.expr) {
+                this.rejectOwnedEscape(node.expr, 'retornar');
+                const exprType = this.visitExprWithTarget(node.expr, method.returnType);
+                if (exprType !== 'error') {
+                    const kind = method.isCtor ? 'constructor' : 'destructor';
+                    this.pushError(`El ${kind} '${method.name}' no puede retornar un valor.`, node);
+                }
+            }
+            return null;
+        }
+        if (returnTypes.length > 1) {
+            if (returnTypes.includes('void')) {
+                for (const expr of node.exprs || []) this.visitNode(expr);
+                this.pushError(`Una función no puede incluir 'void' entre sus resultados.`, node);
+                return null;
+            }
+            if (!node.exprs || node.expr) {
+                if (node.expr) this.visitNode(node.expr);
+                this.pushError(`El método '${method.name}' debe retornar ${returnTypes.length} valores entre paréntesis.`, node);
+                return null;
+            }
+            if (node.exprs.length !== returnTypes.length) {
+                for (const expr of node.exprs) this.visitNode(expr);
+                this.pushError(`El método '${method.name}' debe retornar ${returnTypes.length} valores, se retornaron ${node.exprs.length}.`, node);
+                return null;
+            }
+            for (let i = 0; i < node.exprs.length; i++) {
+                const expr = node.exprs[i];
+                this.rejectOwnedEscape(expr, 'retornar');
+                const exprType = this.visitExprWithTarget(expr, returnTypes[i]);
+                if (exprType !== 'error' && !this.canAssignType(returnTypes[i], exprType, expr)) {
+                    this.pushError(`El resultado ${i + 1} de '${method.name}' debe ser '${returnTypes[i]}', pero se retornó '${exprType}'.`, expr);
+                }
+            }
+            return null;
+        }
+        if (node.exprs) {
+            for (const expr of node.exprs) this.visitNode(expr);
+            this.pushError(`El método '${method.name}' no tiene una firma de retorno múltiple.`, node);
+            return null;
+        }
+
         let exprType = null;
         if (node.expr) {
             this.rejectOwnedEscape(node.expr, 'retornar');
             exprType = this.visitExprWithTarget(node.expr, method.returnType);
         }
 
-        if (method.isCtor || method.isDtor) {
-            if (node.expr && exprType !== 'error') {
-                const kind = method.isCtor ? 'constructor' : 'destructor';
-                this.pushError(`El ${kind} '${method.name}' no puede retornar un valor.`, node);
-            }
-            return null;
-        }
         if (method.returnType === 'void') {
             if (node.expr && exprType !== 'error') {
                 this.pushError(`El método '${method.name}' es de tipo 'void' pero retorna un valor de tipo '${exprType}'.`, node);
@@ -2759,7 +2884,7 @@ export class SemanticAnalyzer {
                 }
                 node._resolvedTopLevelFunction = candidate.member.node;
                 if (structLitIndices.length > 0) this.resolveStructLiteralArgs(args, candidate.member.paramTypes, structLitIndices);
-                return candidate.member.returnType || 'any';
+                return this.callReturnType(node, candidate.member.returnTypes || [candidate.member.returnType || 'any']);
             }
             const sym = this.resolveQualified(callee.parts) ||
                         this.resolveQualifiedFrom(this.globalScope, callee.parts);
@@ -2779,7 +2904,7 @@ export class SemanticAnalyzer {
                 }
                 node._resolvedTopLevelFunction = sym.node;
                 if (structLitIndices.length > 0) this.resolveStructLiteralArgs(args, sym.paramTypes || [], structLitIndices);
-                return sym.returnType || 'any';
+                return this.callReturnType(node, sym.returnTypes || [sym.returnType || 'any']);
             }
             if (!sym.isVariadic && sym.paramCount !== undefined && sym.paramCount !== args.length) {
                 this.pushError(`'${callee.parts.join('::')}' espera ${sym.paramCount} argumento(s), se pasaron ${args.length}.`, node);
@@ -2787,7 +2912,7 @@ export class SemanticAnalyzer {
             if (structLitIndices.length > 0) {
                 this.resolveStructLiteralArgs(args, sym.paramTypes || [], structLitIndices);
             }
-            return sym.returnType || 'any';
+            return this.callReturnType(node, sym.returnTypes || [sym.returnType || 'any']);
         }
 
         if (callee.kind === 'Identifier') {
@@ -2825,6 +2950,13 @@ export class SemanticAnalyzer {
             candidates.push(...topLevelCandidates);
             candidates.push(...this.lookupGlobalClassMethods(callee.name));
 
+            const uniqueCandidates = new Map();
+            for (const candidate of candidates) {
+                const key = candidate.member.node || candidate.member;
+                if (!uniqueCandidates.has(key)) uniqueCandidates.set(key, candidate);
+            }
+            candidates.splice(0, candidates.length, ...uniqueCandidates.values());
+
             if (candidates.length === 0) {
                 this.pushError(`Llamada a '${callee.name}()' no declarada.`, callee);
                 return 'error';
@@ -2847,7 +2979,7 @@ export class SemanticAnalyzer {
                 }
                 node._resolvedTopLevelFunction = m.node;
                 if (structLitIndices.length > 0) this.resolveStructLiteralArgs(args, m.paramTypes, structLitIndices);
-                return m.returnType || 'any';
+                return this.callReturnType(node, m.returnTypes || [m.returnType || 'any']);
             }
             if (resolved.candidate.owner) {
                 if (!this.isAccessible(m, resolved.candidate.owner)) {
@@ -2864,7 +2996,7 @@ export class SemanticAnalyzer {
             if (structLitIndices.length > 0) {
                 this.resolveStructLiteralArgs(args, m.paramTypes, structLitIndices);
             }
-            return m.returnType || 'any';
+            return this.callReturnType(node, m.returnTypes || [m.returnType || 'any']);
         }
 
         if (callee.kind === 'MemberAccess') {
@@ -2897,7 +3029,8 @@ export class SemanticAnalyzer {
                 return 'error';
             }
             const ownedReceiver = this.ownedLocalFromExpr(callee.object);
-            const returnType = m.returnType || 'any';
+            const returnTypes = m.returnTypes || [m.returnType || 'any'];
+            const returnType = returnTypes[0] || 'any';
             if (ownedReceiver && this.isOwnedReferenceType(returnType)) {
                 this.pushError(`No se puede obtener '${returnType}' desde '${ownedReceiver.name}': la referencia podría sobrevivir al propietario.`, node);
                 return 'error';
@@ -2907,7 +3040,7 @@ export class SemanticAnalyzer {
             if (structLitIndices.length > 0) {
                 this.resolveStructLiteralArgs(args, m.paramTypes, structLitIndices);
             }
-            return returnType;
+            return this.callReturnType(node, returnTypes);
         }
 
         this.pushError(`Expresión no llamable.`, node);
@@ -3112,6 +3245,10 @@ export class SemanticAnalyzer {
                 return 'error';
             }
             const member = accessible[0].member;
+            if ((member.returnTypes || []).length > 1) {
+                this.pushError(`La función '${node.parts.join('::')}' con resultados múltiples no puede usarse como valor de tipo función.`, node);
+                return 'error';
+            }
             node._resolvedTopLevelFunction = member.node;
             return `fn(${member.paramTypes.join(',')})->${member.returnType}`;
         }
@@ -3477,6 +3614,10 @@ export class SemanticAnalyzer {
                 }
                 if (!this.checkStaticAccess(found.member, name, node)) return 'error';
                 if (found.member.kind === 'MethodDecl' && found.member.isStatic && found.member.hasBody) {
+                    if ((found.member.returnTypes || []).length > 1) {
+                        this.pushError(`La función '${name}' con resultados múltiples no puede usarse como valor de tipo función.`, node);
+                        return 'error';
+                    }
                     return `fn(${found.member.paramTypes.join(',')})->${found.member.returnType}`;
                 }
                 return found.member.type || 'any';
@@ -3490,6 +3631,10 @@ export class SemanticAnalyzer {
                 return 'error';
             }
             if (globalFound.member.kind === 'MethodDecl' && globalFound.member.isStatic && globalFound.member.hasBody) {
+                if ((globalFound.member.returnTypes || []).length > 1) {
+                    this.pushError(`La función '${name}' con resultados múltiples no puede usarse como valor de tipo función.`, node);
+                    return 'error';
+                }
                 node._resolvedStaticFn = { className: globalFound.owner.name, methodName: name };
                 return `fn(${globalFound.member.paramTypes.join(',')})->${globalFound.member.returnType}`;
             }
@@ -3525,6 +3670,10 @@ export class SemanticAnalyzer {
                 return 'error';
             }
             if (sym.kind === 'MethodDecl' && sym.isStatic && sym.hasBody) {
+                if ((sym.returnTypes || []).length > 1) {
+                    this.pushError(`La función '${name}' con resultados múltiples no puede usarse como valor de tipo función.`, node);
+                    return 'error';
+                }
                 return `fn(${sym.paramTypes.join(',')})->${sym.returnType}`;
             }
             return sym.type || 'any';
@@ -3537,6 +3686,10 @@ export class SemanticAnalyzer {
             .filter(candidate => this.isTopLevelFunctionAccessible(candidate.member, candidate.owner));
         if (accessibleTopLevelMethods.length === 1) {
             const member = accessibleTopLevelMethods[0].member;
+            if ((member.returnTypes || []).length > 1) {
+                this.pushError(`La función '${name}' con resultados múltiples no puede usarse como valor de tipo función.`, node);
+                return 'error';
+            }
             node._resolvedTopLevelFunction = member.node;
             return `fn(${member.paramTypes.join(',')})->${member.returnType}`;
         }
@@ -3549,7 +3702,13 @@ export class SemanticAnalyzer {
             if (clsSym.kind === 'ClassDecl' && clsSym.scope && !clsSym.isBuiltin) {
                 const methods = this.lookupMethods(clsSym, name);
                 const m = methods.find(c => c.member.isStatic && c.member.hasBody);
-                if (m) return `fn(${m.member.paramTypes.join(',')})->${m.member.returnType}`;
+                if (m) {
+                    if ((m.member.returnTypes || []).length > 1) {
+                        this.pushError(`La función '${name}' con resultados múltiples no puede usarse como valor de tipo función.`, node);
+                        return 'error';
+                    }
+                    return `fn(${m.member.paramTypes.join(',')})->${m.member.returnType}`;
+                }
             }
         }
 

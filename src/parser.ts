@@ -305,7 +305,7 @@ export class Parser {
     isTopLevelMemberStart() {
         const t = this.peek();
         if (t.kind === 'keyword' && TOPLEVEL_MODIFIERS.includes(t.lexeme)) return true;
-        return this.isTypeName();
+        return this.check('lparen', '(') || this.isTypeName();
     }
 
     isTopLevelTypeDeclStart() {
@@ -381,17 +381,21 @@ export class Parser {
             throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] 'protected' solo puede usarse en miembros de una clase.`);
         }
 
-        if (!this.isTypeName()) {
+        if (!this.isTypeName() && !this.check('lparen', '(')) {
             const tok = this.peek();
             throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba un tipo de datos para la declaración top-level, se encontró '${tok.lexeme}'`);
         }
-        const declaredType = this.parseTypeName();
+        const { returnType: declaredType, returnTypes } = this.parseReturnTypes();
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del método o variable');
 
         if (this.check('lparen', '(')) {
-            const method = this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok, isExtern, attributes);
+            const method = this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok, isExtern, attributes, returnTypes);
             method._topLevelFunction = true;
             return method;
+        }
+
+        if (returnTypes.length > 1) {
+            throw new Error(`[SyntaxError] [${nameTok.line}:${nameTok.column}] Los resultados múltiples solo pueden declararse en funciones.`);
         }
 
         if (isExtern || attributes.length > 0) {
@@ -643,11 +647,11 @@ export class Parser {
             return this.at({ kind: 'ConstructorDecl', visibility, params, body }, nameTok);
         }
 
-        if (!this.isTypeName()) {
+        if (!this.isTypeName() && !this.check('lparen', '(')) {
             const tok = this.peek();
             throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba un tipo de datos para el miembro, se encontró '${tok.lexeme}'`);
         }
-        const declaredType = this.parseTypeName();
+        const { returnType: declaredType, returnTypes } = this.parseReturnTypes();
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del método o campo');
 
         if (nameTok.lexeme === className && !isInterface) {
@@ -655,7 +659,11 @@ export class Parser {
         }
 
         if (this.check('lparen', '(')) {
-            return this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok, isExtern, attributes);
+            return this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok, isExtern, attributes, returnTypes);
+        }
+
+        if (returnTypes.length > 1) {
+            throw new Error(`[SyntaxError] [${nameTok.line}:${nameTok.column}] Los resultados múltiples solo pueden declararse en métodos.`);
         }
 
         if (isExtern || attributes.length > 0) {
@@ -669,7 +677,7 @@ export class Parser {
         return this.parseClassFieldDecl(visibility, isStatic, isConst, declaredType, nameTok);
     }
 
-    parseMethodDecl(visibility: any, isStatic: boolean, isVirtual: boolean, isOverride: boolean, returnType: string, nameTok: any, isExtern = false, attributes: any[] = []) {
+    parseMethodDecl(visibility: any, isStatic: boolean, isVirtual: boolean, isOverride: boolean, returnType: string, nameTok: any, isExtern = false, attributes: any[] = [], returnTypes: string[] = [returnType]) {
         this.consume('lparen', '(', "Se esperaba '('");
         const params = [];
         if (!this.check('rparen')) {
@@ -690,7 +698,7 @@ export class Parser {
         if (this.match('semicolon')) {
             return this.at({
                 kind: 'MethodDecl', visibility, isStatic, isVirtual, isOverride,
-                returnType, name: nameTok.lexeme, params, body: null, isExtern, attributes,
+                returnType, returnTypes, name: nameTok.lexeme, params, body: null, isExtern, attributes,
             }, nameTok);
         }
 
@@ -702,7 +710,7 @@ export class Parser {
         const body = this.parseBeginEnd();
         return this.at({
             kind: 'MethodDecl', visibility, isStatic, isVirtual, isOverride,
-            returnType, name: nameTok.lexeme, params, body, isExtern, attributes,
+            returnType, returnTypes, name: nameTok.lexeme, params, body, isExtern, attributes,
         }, nameTok);
     }
 
@@ -748,6 +756,7 @@ export class Parser {
         }
         if (this.match('keyword', 'return')) return this.parseReturn(start);
         if (this.match('lbraken', '{')) return this.parseBeginEnd(start);
+        if (this.looksLikeMultiVarDecl()) return this.parseMultiVarDecl(start);
 
         if (this.match('keyword', 'const')) {
             const varType = this.parseTypeName();
@@ -847,6 +856,59 @@ export class Parser {
         }
     }
 
+    private parseReturnTypes(): { returnType: string; returnTypes: string[] } {
+        if (!this.match('lparen', '(')) {
+            const returnType = this.parseTypeName();
+            return { returnType, returnTypes: [returnType] };
+        }
+        const returnTypes: string[] = [];
+        if (!this.check('rparen')) {
+            do { returnTypes.push(this.parseTypeName()); } while (this.match('comma'));
+        }
+        this.consume('rparen', ')', "Se esperaba ')' después de los tipos de retorno");
+        if (returnTypes.length < 2) {
+            const tok = this.previous();
+            throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Una firma de retorno múltiple requiere al menos dos tipos.`);
+        }
+        return { returnType: 'void', returnTypes };
+    }
+
+    private looksLikeMultiVarDecl(): boolean {
+        if (!this.check('lparen', '(')) return false;
+        const save = this.pos;
+        try {
+            this.advance();
+            let count = 0;
+            do {
+                if (!this.isTypeName()) return false;
+                this.parseTypeName();
+                this.consume('identifier', undefined, 'Se esperaba un identificador');
+                count++;
+            } while (this.match('comma'));
+            this.consume('rparen', ')', "Se esperaba ')' ");
+            return count > 0 && this.check('operator', '=');
+        } catch {
+            return false;
+        } finally {
+            this.pos = save;
+        }
+    }
+
+    private parseMultiVarDecl(start: any): any {
+        this.consume('lparen', '(', "Se esperaba '('");
+        const declarations = [];
+        do {
+            const type = this.parseTypeName();
+            const name = this.consume('identifier', undefined, 'Se esperaba nombre para el destino del resultado');
+            declarations.push({ type, name: name.lexeme, line: name.line, column: name.column });
+        } while (this.match('comma'));
+        this.consume('rparen', ')', "Se esperaba ')' después de los destinos");
+        this.consume('operator', '=', "Se esperaba '=' después de los destinos");
+        const value = this.parseExpression();
+        this.consume('semicolon', undefined, "Se esperaba ';' después de la llamada de resultados múltiples");
+        return this.at({ kind: 'MultiVarDecl', declarations, value }, start);
+    }
+
     private _parseTypeNameInner(): string {
         if (this.check('keyword', 'fn')) {
             this.advance();
@@ -905,9 +967,24 @@ export class Parser {
 
     parseReturn(start: any) {
         let expr = null;
-        if (!this.check('semicolon')) expr = this.parseExpression();
+        let exprs: any[] | null = null;
+        if (!this.check('semicolon')) {
+            if (this.match('lparen', '(')) {
+                const first = this.parseExpression();
+                if (this.match('comma')) {
+                    exprs = [first];
+                    do { exprs.push(this.parseExpression()); } while (this.match('comma'));
+                    this.consume('rparen', ')', "Se esperaba ')' después de los resultados");
+                } else {
+                    this.consume('rparen', ')', 'Falta cerrar paréntesis');
+                    expr = first;
+                }
+            } else {
+                expr = this.parseExpression();
+            }
+        }
         this.consume('semicolon', undefined, "Se esperaba ';' después de return");
-        return this.at({ kind: 'Return', expr }, start);
+        return this.at({ kind: 'Return', expr, exprs }, start);
     }
 
     parseBeginEnd(start?: any) {

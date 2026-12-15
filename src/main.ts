@@ -1,6 +1,7 @@
 // main.ts
 import * as path from 'node:path';
 import { readFile, writeFile, stat, realpath } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { Lexer } from './lexer';
 import { Parser } from './parser';
 import { SemanticAnalyzer } from './semantic';
@@ -231,8 +232,11 @@ try {
     }
 
     let preludeNodes: any[] = [];
-    if (await fileExists('stdlib.cyn')) {
-        const prelude = await loadModule(path.resolve('stdlib.cyn'));
+    const standardLibraryPath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'std.cyn',
+    );
+    if (await fileExists(standardLibraryPath)) {
+        const prelude = await loadModule(standardLibraryPath);
         preludeNodes = prelude.nodes;
     }
 
