@@ -1,0 +1,9 @@
+(int, int) resolve(int a, int b) {
+    return (b, a);
+}
+
+void main() {
+    (int first, int second) = resolve(19, 23);
+    System.println(first);
+    System.println(second);
+}

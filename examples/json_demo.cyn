@@ -1,0 +1,30 @@
+import {Parser, Value, Write} from "../lib/json.cyn";
+
+void main() {
+    string source = "{\"message\":\"hello \\\"Proton\\\"\\nworld\",\"items\":[true,null,-12.5e2]}";
+    ptr root = Parser.parse(source);
+    if (root == 0) {
+        System.println("JSON invalido");
+        return;
+    }
+
+    ptr message = Value.getKey(root, "message");
+    ptr items = Value.getKey(root, "items");
+    System.println(Value.asString(message));
+    System.println(Value.asBool(Value.at(items, 0)));
+    System.println(Value.kindOf(Value.at(items, 1)) == Value.KIND_NULL());
+    System.println(Value.asNumber(Value.at(items, 2)));
+    System.println(Write.serialize(root));
+
+    ptr invalid = Parser.parse("[1,]");
+    System.println(invalid == 0);
+    System.println(Parser.parse("true trailing") == 0);
+    System.println(Parser.parse("01") == 0);
+    System.println(Value.asString(Parser.parse("\"\\u0041\"")));
+    System.println(Value.asString(Parser.parse("\"\\uD83D\\uDE00\"")).length);
+    System.println(Value.asNumber(Parser.parse("0e99999")));
+    ptr growing = Parser.parse("[0,1,2,3,4,5,6,7,8]");
+    System.println(Value.countOf(growing));
+    ptr growingObject = Parser.parse("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5}");
+    System.println(Value.asNumber(Value.getKey(growingObject, "e")));
+}
