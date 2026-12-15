@@ -77,11 +77,13 @@ export class SemanticAnalyzer {
         this.currentScope = this.globalScope;
         this.currentMethod = null;
         this.currentClass = null;
+        this.currentSourceFile = '';
         this.errors = [];
         this.loopDepth = 0;
         this.switchDepth = 0;
-        this.usingAliases = new Map();
-        this.usingWildcards = [];
+        this.usingAliasesByFile = new Map();
+        this.usingWildcardsByFile = new Map();
+        this.wasmExportNames = new Map();
 
         this.specializedClasses = new Map();
         this.pendingSpecializations = [];
@@ -272,14 +274,104 @@ export class SemanticAnalyzer {
     collectUsings(nodes) {
         for (const node of nodes) {
             if (node.kind === 'UsingDecl') {
-                if (node.isWildcard) this.usingWildcards.push(node.name);
-                else {
+                const sourceFile = node._sourceFile || '';
+                if (node.isWildcard) {
+                    if (!this.usingWildcardsByFile.has(sourceFile)) this.usingWildcardsByFile.set(sourceFile, []);
+                    this.usingWildcardsByFile.get(sourceFile).push(node.name);
+                } else {
+                    if (!this.usingAliasesByFile.has(sourceFile)) this.usingAliasesByFile.set(sourceFile, new Map());
                     const shortName = node.parts[node.parts.length - 1];
-                    this.usingAliases.set(shortName, node.parts.join('::'));
+                    this.usingAliasesByFile.get(sourceFile).set(shortName, node.parts.join('::'));
                 }
             } else if (node.kind === 'NamespaceDecl') {
                 this.collectUsings(node.body);
             }
+        }
+    }
+
+    currentUsingAliases() {
+        return this.usingAliasesByFile.get(this.currentSourceFile) || new Map();
+    }
+
+    currentUsingWildcards() {
+        return this.usingWildcardsByFile.get(this.currentSourceFile) || [];
+    }
+
+    namespaceForScope(scope) {
+        while (scope && scope.kind !== 'namespace' && scope.kind !== 'global') scope = scope.parent;
+        return scope?.kind === 'namespace' ? scope.fullName : '';
+    }
+
+    isInternalAccessible(namespaceName) {
+        return !!namespaceName && namespaceName === this.namespaceForScope(this.currentScope);
+    }
+
+    narrowVisibility(first, second) {
+        const rank = { private: 0, internal: 1, public: 2 };
+        return rank[first] <= rank[second] ? first : second;
+    }
+
+    isTypeAccessible(typeSym) {
+        if (typeSym.isBuiltin) return true;
+        if (typeSym.visibility === 'public') return true;
+        if (typeSym.visibility === 'internal') return this.isInternalAccessible(typeSym.namespaceName);
+        return !!typeSym.sourceFile && typeSym.sourceFile === this.currentSourceFile;
+    }
+
+    validateTypeAccessibility(typeName, node) {
+        if (typeof typeName !== 'string') return;
+        if (isFnPtrType(typeName)) {
+            const fnType = parseFnPtrType(typeName);
+            if (fnType) {
+                for (const paramType of fnType.params) this.validateTypeAccessibility(paramType, node);
+                this.validateTypeAccessibility(fnType.ret, node);
+            }
+            return;
+        }
+        if (typeName.endsWith('[]')) {
+            this.validateTypeAccessibility(typeName.slice(0, -2), node);
+            return;
+        }
+        const genericType = this.parseGenericType(typeName);
+        if (genericType) {
+            this.validateTypeAccessibility(genericType.base, node);
+            for (const argument of genericType.args) this.validateTypeAccessibility(argument, node);
+            return;
+        }
+        if (BUILTIN_TYPES_NO_VOID.has(typeName) || typeName === 'void' || typeName === 'ptr' || typeName === 'any') return;
+        const resolvedName = this.resolveTypeName(typeName);
+        const typeSym = this.lookupClassByFullName(resolvedName);
+        if ((typeSym?.kind === 'ClassDecl' || typeSym?.kind === 'EnumDecl') && !this.isTypeAccessible(typeSym)) {
+            this.pushError(`El tipo '${typeName}' es '${typeSym.visibility}' y no es accesible desde este namespace o archivo.`, node);
+        }
+    }
+
+    validateExposedTypeAccessibility(typeName, node, visibility = 'public') {
+        if (typeof typeName !== 'string') return;
+        if (isFnPtrType(typeName)) {
+            const fnType = parseFnPtrType(typeName);
+            if (fnType) {
+                for (const paramType of fnType.params) this.validateExposedTypeAccessibility(paramType, node, visibility);
+                this.validateExposedTypeAccessibility(fnType.ret, node, visibility);
+            }
+            return;
+        }
+        if (typeName.endsWith('[]')) {
+            this.validateExposedTypeAccessibility(typeName.slice(0, -2), node, visibility);
+            return;
+        }
+        const genericType = this.parseGenericType(typeName);
+        if (genericType) {
+            this.validateExposedTypeAccessibility(genericType.base, node, visibility);
+            for (const argument of genericType.args) this.validateExposedTypeAccessibility(argument, node, visibility);
+            return;
+        }
+        if (BUILTIN_TYPES_NO_VOID.has(typeName) || typeName === 'void' || typeName === 'ptr' || typeName === 'any') return;
+        const typeSym = this.lookupClassByFullName(this.resolveTypeName(typeName));
+        const rank = { private: 0, internal: 1, public: 2 };
+        if ((typeSym?.kind === 'ClassDecl' || typeSym?.kind === 'EnumDecl') && !typeSym.isBuiltin &&
+            rank[typeSym.visibility || 'private'] < rank[visibility]) {
+            this.pushError(`El tipo '${typeName}' no puede exponerse en una declaración '${visibility}' porque es '${typeSym.visibility || 'private'}'.`, node);
         }
     }
 // resolveOverload(candidates, argTypes, argNodes = null) {
@@ -390,15 +482,19 @@ export class SemanticAnalyzer {
         const g = this.parseGenericType(fullName);
         if (g) {
             const base = this.resolveTypeName(g.base);
-            const template = this.globalScope.lookup(base);
+            const template = this.resolveQualified(base.split('::')) || this.globalScope.lookup(base);
             if (template && template.kind === 'ClassDecl' && template.isGeneric) {
                 return this.ensureSpecializedClass(base, g.args);
             }
             return null;
         }
 
-        if (this.usingAliases.has(fullName)) fullName = this.usingAliases.get(fullName);
-        if (!fullName.includes('::')) return this.globalScope.lookup(fullName);
+        const aliases = this.currentUsingAliases();
+        if (aliases.has(fullName)) fullName = aliases.get(fullName);
+        if (!fullName.includes('::')) {
+            const contextual = this.resolveQualified([fullName]);
+            return contextual || this.globalScope.lookup(fullName);
+        }
         const parts = fullName.split('::');
         return this.resolveQualifiedFrom(this.globalScope, parts);
     }
@@ -448,14 +544,17 @@ export class SemanticAnalyzer {
 
         const g = this.parseGenericType(name);
         if (g) {
-            const resolvedBase = this.usingAliases.get(g.base) ?? g.base;
+            const resolvedBase = this.currentUsingAliases().get(g.base) ?? g.base;
             const resolvedArgs = g.args.map(a => this.resolveTypeName(a));
             return `${resolvedBase}<${resolvedArgs.join(',')}>`;
         }
 
-        if (this.usingAliases.has(name)) return this.usingAliases.get(name);
+        const aliases = this.currentUsingAliases();
+        if (aliases.has(name)) return aliases.get(name);
+        const contextual = this.resolveQualified([name]);
+        if (contextual?.kind === 'ClassDecl' || contextual?.kind === 'EnumDecl') return contextual.name;
         if (this.globalScope.lookup(name)) return name;
-        for (const ns of this.usingWildcards) {
+        for (const ns of this.currentUsingWildcards()) {
             const candidate = `${ns}::${name}`;
             if (this.lookupClassByFullName(candidate)) return candidate;
         }
@@ -466,32 +565,46 @@ export class SemanticAnalyzer {
         if (!sym || sym._signaturesDone) return;
         sym._signaturesDone = true;
 
-        if (sym.baseName) {
-            const parts = sym.baseName.split('::');
-            let baseSym = parts.length === 1
-                ? this.resolveQualified(parts)
-                : this.resolveQualifiedFrom(this.globalScope, parts);
-            if (!baseSym) baseSym = this.lookupClassByFullName(sym.baseName);
+        const previousSourceFile = this.currentSourceFile;
+        const previousScope = this.currentScope;
+        this.currentSourceFile = sym.node?._sourceFile || '';
+        this.currentScope = sym.scope;
+        try {
+            if (sym.baseName) {
+                const parts = sym.baseName.split('::');
+                let baseSym = parts.length === 1
+                    ? this.resolveQualified(parts)
+                    : this.resolveQualifiedFrom(this.globalScope, parts);
+                if (!baseSym) baseSym = this.lookupClassByFullName(sym.baseName);
 
-            if (baseSym && baseSym.kind === 'ClassDecl') {
-                if (baseSym.isFinal) {
+                if (baseSym && baseSym.kind === 'ClassDecl') {
+                    if (!this.isTypeAccessible(baseSym)) {
+                        this.pushError(
+                            `El tipo base '${sym.baseName}' es '${baseSym.visibility}' y no es accesible desde este namespace o archivo.`,
+                            sym.node,
+                        );
+                    } else if (baseSym.isFinal) {
+                        this.pushError(
+                            `La clase '${sym.name}' no puede heredar de '${baseSym.name}' porque es 'final'.`,
+                            sym.node,
+                        );
+                    } else {
+                        sym.baseRef = baseSym;
+                    }
+                } else if (!baseSym) {
                     this.pushError(
-                        `La clase '${sym.name}' no puede heredar de '${baseSym.name}' porque es 'final'.`,
+                        `La clase base '${sym.baseName}' usada por '${sym.name}' no está declarada.`,
                         sym.node,
                     );
-                } else {
-                    sym.baseRef = baseSym;
                 }
-            } else if (!baseSym) {
-                this.pushError(
-                    `La clase base '${sym.baseName}' usada por '${sym.name}' no está declarada.`,
-                    sym.node,
-                );
             }
-        }
 
-        this.registerClassSignatures(sym.node, sym);
-        sym.isEffectivelyAbstract = this.computeAbstractness(sym);
+            this.registerClassSignatures(sym.node, sym);
+            sym.isEffectivelyAbstract = this.computeAbstractness(sym);
+        } finally {
+            this.currentSourceFile = previousSourceFile;
+            this.currentScope = previousScope;
+        }
     }
 
     ensureSpecializedClass(baseName, args) {
@@ -543,12 +656,15 @@ export class SemanticAnalyzer {
             isInterface: template.isInterface,
             isAbstract: false,
             isStruct: template.isStruct,
-            isFinal: false,
+            isFinal: !!template.isFinal,
             isEffectivelyAbstract: false,
             isGeneric: false,
             isSpecialized: true,
             templateBase: baseName,
             templateNode: template.node,
+            visibility: template.visibility,
+            namespaceName: template.namespaceName,
+            sourceFile: template.sourceFile,
             typeArgs: resolvedArgs,
             typeParams: [],
             scope,
@@ -677,52 +793,40 @@ export class SemanticAnalyzer {
         this.globalScope.define('File', cls('File', fileScope));
     }
 
-    wrapTopLevelDecls() {
-        const members = [];
-        const rest = [];
-        for (const node of this.ast.body) {
-            if (node.kind === 'MethodDecl') {
-                node.isStatic = true;
-                if (!node.visibility) node.visibility = 'public';
-                members.push(node);
-            } else if (node.kind === 'FieldDecl') {
-                node.isStatic = true;
-                if (!node.visibility) node.visibility = 'public';
-                members.push(node);
-            } else if (node.kind === 'VarDecl') {
-                members.push({
-                    kind: 'FieldDecl',
-                    name: node.name,
-                    type: node.type,
-                    value: node.value,
-                    isConst: node.isConst || false,
-                    isStatic: true,
-                    visibility: 'public',
-                    line: node.line,
-                    column: node.column,
-                    _sourceFile: node._sourceFile,
-                });
-            } else {
-                rest.push(node);
+    wrapTopLevelFields() {
+        const wrap = (nodes) => {
+            const members = [];
+            const rest = [];
+            for (const node of nodes) {
+                if (node.kind === 'NamespaceDecl') {
+                    node.body = wrap(node.body);
+                    rest.push(node);
+                } else if (node.kind === 'FieldDecl') {
+                    node.isStatic = true;
+                    if (!node.visibility) node.visibility = 'private';
+                    members.push(node);
+                } else if (node.kind === 'VarDecl') {
+                    members.push({
+                        kind: 'FieldDecl',
+                        name: node.name,
+                        type: node.type,
+                        value: node.value,
+                        isConst: node.isConst || false,
+                        isStatic: true,
+                        visibility: 'private',
+                        line: node.line,
+                        column: node.column,
+                        _sourceFile: node._sourceFile,
+                    });
+                } else {
+                    rest.push(node);
+                }
             }
-        }
-        if (members.length === 0) return;
+            if (members.length === 0) return nodes;
 
-        const existing = rest.find(n => n.kind === 'ClassDecl' && n.name === 'Global');
-        if (existing) {
-            for (const m of members) {
-                m.isStatic = true;
-                if (!m.visibility) m.visibility = 'public';
-                existing.members.push(m);
-            }
-            this.ast.body = rest;
-            return;
-        }
-
-        this.ast.body = [
-            {
+            return [{
                 kind: 'ClassDecl',
-                name: 'Global',
+                name: '\0proton_top_level_fields',
                 isInterface: false,
                 isAbstract: false,
                 isStruct: false,
@@ -733,23 +837,125 @@ export class SemanticAnalyzer {
                 line: members[0].line,
                 column: members[0].column,
                 _sourceFile: members[0]._sourceFile,
-                _synthetic: true,
-            },
-            ...rest,
-        ];
+                _syntheticTopLevelFields: true,
+            }, ...rest];
+        };
+        this.ast.body = wrap(this.ast.body);
+    }
+
+    lookupTopLevelMethods(name) {
+        const aliases = this.currentUsingAliases();
+        if (aliases.has(name)) {
+            const aliased = this.lookupQualifiedTopLevelMethods(aliases.get(name).split('::'));
+            if (aliased.length > 0) return aliased;
+        }
+        let scope = this.currentScope;
+        while (scope) {
+            if (scope.kind === 'namespace' || scope.kind === 'global') {
+                const methods = [];
+                for (const [key, member] of scope.symbols) {
+                    if (member.kind === 'MethodDecl' && member.topLevel && key.startsWith(`${name}#`)) {
+                        methods.push({ member, owner: scope, isTopLevel: true });
+                    }
+                }
+                if (methods.length > 0) return methods;
+            }
+            scope = scope.parent;
+        }
+        const imported = [];
+        for (const namespace of this.currentUsingWildcards()) {
+            const sym = this.resolveQualifiedFrom(this.globalScope, namespace.split('::'));
+            if (!sym?.scope) continue;
+            for (const [key, member] of sym.scope.symbols) {
+                if (member.kind === 'MethodDecl' && member.topLevel && key.startsWith(`${name}#`)) {
+                    imported.push({ member, owner: sym.scope, isTopLevel: true });
+                }
+            }
+        }
+        const distinct = new Map();
+        for (const candidate of imported) distinct.set(candidate.member.node, candidate);
+        return [...distinct.values()];
+    }
+
+    lookupGlobalClassMethods(name) {
+        const methods = [];
+        const collect = (scope) => {
+            for (const [, sym] of scope.symbols) {
+                if (sym.kind === 'ClassDecl' && sym.scope && !sym.isBuiltin) {
+                    methods.push(...this.lookupMethods(sym, name).filter(candidate => candidate.member.isStatic));
+                } else if (sym.kind === 'NamespaceDecl' && sym.scope) {
+                    collect(sym.scope);
+                }
+            }
+        };
+        collect(this.globalScope);
+        return methods;
     }
 
     lookupGlobalClassMember(name) {
-        const g = this.globalScope.lookupCurrent('Global');
-        if (!g || g.kind !== 'ClassDecl' || !g.scope) return null;
-        const m = g.scope.lookupCurrent(name);
-        if (!m) return null;
-        return { member: m, owner: g };
+        const collect = (scope) => {
+            for (const [, sym] of scope.symbols) {
+                if (sym.kind === 'ClassDecl' && sym.scope && !sym.isBuiltin) {
+                    const found = this.lookupMember(sym, name);
+                    if (found && (found.member.kind === 'FieldDecl' || found.member.kind === 'MethodDecl') && found.member.isStatic) return found;
+                } else if (sym.kind === 'NamespaceDecl' && sym.scope) {
+                    const found = collect(sym.scope);
+                    if (found) return found;
+                }
+            }
+            return null;
+        };
+        return collect(this.globalScope);
+    }
+
+    lookupQualifiedTopLevelMethods(parts) {
+        if (parts.length === 0) return [];
+        const resolvedParts = [...parts];
+        const aliases = this.currentUsingAliases();
+        if (aliases.has(resolvedParts[0])) {
+            resolvedParts.splice(0, 1, ...aliases.get(resolvedParts[0]).split('::'));
+        }
+        const name = resolvedParts.pop();
+        if (resolvedParts.length === 0) {
+            const methods = [];
+            for (const [key, member] of this.globalScope.symbols) {
+                if (member.kind === 'MethodDecl' && member.topLevel && key.startsWith(`${name}#`)) {
+                    methods.push({ member, owner: this.globalScope, isTopLevel: true });
+                }
+            }
+            return methods;
+        }
+        const namespace = this.resolveQualified(resolvedParts) ||
+            this.resolveQualifiedFrom(this.globalScope, resolvedParts);
+        if (!namespace || namespace.kind !== 'NamespaceDecl' || !namespace.scope) return [];
+        const methods = [];
+        for (const [key, member] of namespace.scope.symbols) {
+            if (member.kind === 'MethodDecl' && member.topLevel && key.startsWith(`${name}#`)) {
+                methods.push({ member, owner: namespace.scope, isTopLevel: true });
+            }
+        }
+        return methods;
+    }
+
+    isTopLevelFunctionAccessible(member, _ownerScope) {
+        if (member.visibility === 'public') return true;
+        if (member.visibility === 'internal') {
+            return this.isInternalAccessible(member.ownerNamespace || _ownerScope?.fullName || '');
+        }
+        return !!member.node?._sourceFile && member.node._sourceFile === this.currentSourceFile;
+    }
+
+    isWithinScope(scope, ancestor) {
+        while (scope) {
+            if (scope === ancestor) return true;
+            scope = scope.parent;
+        }
+        return false;
     }
 
     analyze() {
         this.seedBuiltins();
-        this.wrapTopLevelDecls();
+        this.wrapTopLevelFields();
         this.collectUsings(this.ast.body);
         this.registerScopes(this.ast.body, this.globalScope);
 
@@ -759,14 +965,34 @@ export class SemanticAnalyzer {
         for (const sym of allClasses) {
             if (sym.isGeneric) continue;
             if (!sym.baseName) continue;
-            const parts = sym.baseName.split('::');
-            const baseSym = parts.length === 1
-                ? this.resolveQualified(parts)
-                : this.resolveQualifiedFrom(this.globalScope, parts);
-            const finalBase = baseSym || this.lookupClassByFullName(sym.baseName);
+            const previousSourceFile = this.currentSourceFile;
+            const previousScope = this.currentScope;
+            this.currentSourceFile = sym.node._sourceFile || '';
+            this.currentScope = sym.scope;
+            let finalBase;
+            let finalBaseAccessible = false;
+            try {
+                const parts = sym.baseName.split('::');
+                const baseSym = parts.length === 1
+                    ? this.resolveQualified(parts)
+                    : this.resolveQualifiedFrom(this.globalScope, parts);
+                finalBase = baseSym || this.lookupClassByFullName(sym.baseName);
+                finalBaseAccessible = !!finalBase && this.isTypeAccessible(finalBase);
+            } finally {
+                this.currentSourceFile = previousSourceFile;
+                this.currentScope = previousScope;
+            }
             if (!finalBase) {
                 this.pushError(`La clase base '${sym.baseName}' usada por '${sym.name}' no está declarada.`, sym.node);
                 continue;
+            }
+            if (!finalBaseAccessible) {
+                this.pushError(`El tipo base '${sym.baseName}' es '${finalBase.visibility}' y no es accesible desde este namespace o archivo.`, sym.node);
+                continue;
+            }
+            const visibilityRank = { private: 0, internal: 1, public: 2 };
+            if (visibilityRank[finalBase.visibility || 'private'] < visibilityRank[sym.visibility || 'private']) {
+                this.pushError(`La clase '${sym.name}' no puede exponer su tipo base '${finalBase.name}' porque es '${finalBase.visibility || 'private'}'.`, sym.node);
             }
             if (finalBase.isFinal) {
                 this.pushError(`La clase '${sym.name}' no puede heredar de '${finalBase.name}' porque '${finalBase.name}' es 'final'.`, sym.node);
@@ -793,7 +1019,16 @@ export class SemanticAnalyzer {
 
         for (const sym of allClasses) {
             if (sym.isGeneric) continue;
-            this.registerClassSignatures(sym.node, sym);
+            const previousSourceFile = this.currentSourceFile;
+            const previousScope = this.currentScope;
+            this.currentSourceFile = sym.node._sourceFile || '';
+            this.currentScope = sym.scope;
+            try {
+                this.registerClassSignatures(sym.node, sym);
+            } finally {
+                this.currentSourceFile = previousSourceFile;
+                this.currentScope = previousScope;
+            }
         }
         for (const sym of allClasses) {
             if (sym.isGeneric) continue;
@@ -803,6 +1038,8 @@ export class SemanticAnalyzer {
             if (sym.isGeneric) continue;
             this.analyzeClassBodies(sym.node, sym);
         }
+
+        this.analyzeTopLevelFunctionBodies(this.ast.body, this.globalScope);
 
         while (this.pendingSpecializations.length > 0) {
             const sym = this.pendingSpecializations.shift();
@@ -860,6 +1097,9 @@ export class SemanticAnalyzer {
                     isFinal: !!node.isFinal,
                     isEffectivelyAbstract: !!node.isAbstract,
                     isGeneric: typeParams.length > 0,
+                    visibility: node.visibility || 'private',
+                    namespaceName: this.namespaceForScope(scope),
+                    sourceFile: node._sourceFile || null,
                     typeParams,
                     baseName: node.base?.name || null,
                     baseVisibility: node.base?.visibility || null,
@@ -893,8 +1133,128 @@ export class SemanticAnalyzer {
                 scope.define(node.name, {
                     kind: 'EnumDecl',
                     name: fullName, shortName: node.name,
+                    visibility: node.visibility || 'private',
+                    namespaceName: this.namespaceForScope(scope),
+                    sourceFile: node._sourceFile || null,
                     members, node,
                 });
+            } else if (node.kind === 'MethodDecl' && node._topLevelFunction) {
+                const previousSourceFile = this.currentSourceFile;
+                this.currentSourceFile = node._sourceFile || '';
+                let paramTypes;
+                const previousScope = this.currentScope;
+                try {
+                    this.currentScope = scope;
+                    paramTypes = node.params.map(param => this.resolveTypeName(param.type || 'any'));
+                    for (const param of node.params) this.validateTypeAccessibility(param.type || 'any', param);
+                    this.validateTypeAccessibility(node.returnType || 'void', node);
+                    const exposure = node.visibility || 'private';
+                    for (const param of node.params) this.validateExposedTypeAccessibility(param.type || 'any', param, exposure);
+                    this.validateExposedTypeAccessibility(node.returnType || 'void', node, exposure);
+                } finally {
+                    this.currentSourceFile = previousSourceFile;
+                    this.currentScope = previousScope;
+                }
+                const signature = this.methodSig(node.name, node.params.length, paramTypes);
+                if (scope.lookupCurrent(signature)) {
+                    this.pushError(`La función top-level '${node.name}' con esta firma ya está declarada en '${scope.fullName || 'el ámbito global'}'.`, node);
+                    continue;
+                }
+                this.validateTopLevelWasmAttributes(node, paramTypes);
+                scope.define(signature, {
+                    kind: 'MethodDecl',
+                    name: node.name,
+                    visibility: node.visibility || 'private',
+                    ownerNamespace: this.namespaceForScope(scope),
+                    returnType: node.returnType || 'void',
+                    isStatic: true,
+                    isVirtual: false,
+                    hasBody: !!node.body || !!node.isExtern,
+                    paramCount: paramTypes.length,
+                    paramTypes,
+                    topLevel: true,
+                    ownerScope: scope,
+                    node,
+                });
+            }
+        }
+    }
+
+    validateTopLevelWasmAttributes(member, paramTypes) {
+        const attributes = member.attributes || [];
+        const imports = attributes.filter(attribute => attribute.name === 'WasmImport');
+        const exports = attributes.filter(attribute => attribute.name === 'WasmExport');
+        for (const attribute of attributes) {
+            if (attribute.name !== 'WasmImport' && attribute.name !== 'WasmExport') {
+                this.pushError(`Atributo '${attribute.name}' no reconocido.`, attribute);
+            }
+        }
+        const stringArgs = (attribute, count) => {
+            if (attribute.args.length !== count || attribute.args.some(arg => arg.kind !== 'StringLiteral')) {
+                this.pushError(`${attribute.name} espera ${count} argumento(s) de texto literal.`, attribute);
+                return null;
+            }
+            return attribute.args.map(arg => arg.value);
+        };
+
+        if (imports.length > 1 || exports.length > 1) this.pushError('Una función no puede repetir atributos WASM.', member);
+        if (imports.length) {
+            const values = stringArgs(imports[0], 2);
+            if (values) member.wasmImport = { module: values[0], name: values[1] };
+        }
+        if (exports.length) {
+            const attribute = exports[0];
+            let exportName = member.name;
+            if (attribute.args.length === 1) {
+                const values = stringArgs(attribute, 1);
+                if (values) exportName = values[0] || member.name;
+            } else if (attribute.args.length !== 0) {
+                this.pushError('WasmExport espera cero o un argumento de texto literal.', attribute);
+            }
+            member.wasmExport = exportName;
+        }
+
+        if (member.isExtern && !imports.length) this.pushError('Un método extern requiere [WasmImport("module", "name")].', member);
+        if (!member.isExtern && imports.length) this.pushError('[WasmImport] solo puede aplicarse a una función extern.', member);
+        if (member.isExtern && member.body) this.pushError('Una función extern no puede tener cuerpo.', member);
+        if (member.wasmExport && member.isExtern) this.pushError('Una función extern no puede exportarse con [WasmExport].', member);
+        if (member.wasmExport && !member.body) this.pushError('[WasmExport] requiere una implementación con cuerpo.', member);
+        if (member.wasmExport) {
+            if (['memory', '_start', 'main'].includes(member.wasmExport)) {
+                this.pushError(`El nombre de export '${member.wasmExport}' está reservado por el runtime WASM.`, member);
+            }
+            const previous = this.wasmExportNames.get(member.wasmExport);
+            if (previous) this.pushError(`El nombre de export WASM '${member.wasmExport}' ya está usado.`, member);
+            else this.wasmExportNames.set(member.wasmExport, member);
+        }
+        if (member.isExtern || member.wasmExport) {
+            const supported = new Set(['void', 'int', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'char', 'float', 'double', 'bool', 'string', 'ptr']);
+            for (const type of [...paramTypes, this.resolveTypeName(member.returnType || 'void')]) {
+                if (!supported.has(type)) this.pushError(`El tipo '${type}' no tiene una representación WASM externa compatible.`, member);
+            }
+            if (paramTypes.includes('void')) this.pushError(`Un parámetro WASM no puede tener tipo 'void'.`, member);
+        }
+    }
+
+    analyzeTopLevelFunctionBodies(nodes, scope) {
+        for (const node of nodes) {
+            if (node.kind === 'NamespaceDecl') {
+                const namespace = scope.lookupCurrent(node.name);
+                if (namespace?.scope) this.analyzeTopLevelFunctionBodies(node.body, namespace.scope);
+            } else if (node.kind === 'MethodDecl' && node._topLevelFunction && node.body) {
+                const previousScope = this.currentScope;
+                const previousClass = this.currentClass;
+                const previousSourceFile = this.currentSourceFile;
+                this.currentScope = scope;
+                this.currentClass = null;
+                this.currentSourceFile = node._sourceFile || '';
+                try {
+                    this.analyzeMethodBody(node);
+                } finally {
+                    this.currentScope = previousScope;
+                    this.currentClass = previousClass;
+                    this.currentSourceFile = previousSourceFile;
+                }
             }
         }
     }
@@ -907,35 +1267,73 @@ export class SemanticAnalyzer {
     }
 
     verifyEntryPoint() {
-        for (const [, sym] of this.globalScope.symbols) {
-            if (sym.kind === 'ClassDecl' && sym.scope && !sym.isBuiltin && !sym.isGeneric) {
-                const hasMain = this.lookupMethods(sym, 'main').some(c => c.member.isStatic);
-                if (hasMain) return;
+        const findEntryModuleSource = (nodes) => {
+            for (const node of nodes) {
+                if (node.kind !== 'NamespaceDecl') continue;
+                if (node._entryModule) return node._sourceFile || null;
+                const nestedSource = findEntryModuleSource(node.body);
+                if (nestedSource) return nestedSource;
             }
-            if (sym.kind === 'NamespaceDecl' && sym.scope) {
-                if (this.findMainIn(sym.scope)) return;
+            return null;
+        };
+        const entryModuleSource = findEntryModuleSource(this.ast.body);
+        const topLevelMains = [];
+        const collectTopLevelMains = (nodes) => {
+            for (const node of nodes) {
+                if (node.kind === 'NamespaceDecl') collectTopLevelMains(node.body);
+                else if (node.kind === 'MethodDecl' && node._topLevelFunction && node.name === 'main'
+                    && node.body && !node.isExtern
+                    && (!entryModuleSource || node._sourceFile === entryModuleSource)) topLevelMains.push(node);
             }
-        }
-        for (const [, sym] of this.specializedClasses) {
-            if (sym.scope) {
-                const hasMain = this.lookupMethods(sym, 'main').some(c => c.member.isStatic);
-                if (hasMain) return;
-            }
-        }
-        this.pushError("No se encontró un punto de entrada 'static main(...)' en ninguna clase.");
-    }
+        };
+        collectTopLevelMains(this.ast.body);
 
-    findMainIn(scope) {
-        for (const [, sym] of scope.symbols) {
-            if (sym.kind === 'ClassDecl' && sym.scope && !sym.isGeneric) {
-                const hasMain = this.lookupMethods(sym, 'main').some(c => c.member.isStatic);
-                if (hasMain) return true;
+        const classMains = [];
+        const collectClassMains = (scope) => {
+            for (const [, sym] of scope.symbols) {
+                if (sym.kind === 'ClassDecl' && sym.scope && !sym.isBuiltin && !sym.isGeneric) {
+                    for (const member of sym.node.members) {
+                        if (member.kind === 'MethodDecl' && member.name === 'main' && member.isStatic
+                            && member.body && !member.isExtern
+                            && (!entryModuleSource || member._sourceFile === entryModuleSource)) classMains.push(member);
+                    }
+                } else if (sym.kind === 'NamespaceDecl' && sym.scope) {
+                    collectClassMains(sym.scope);
+                }
             }
-            if (sym.kind === 'NamespaceDecl' && sym.scope) {
-                if (this.findMainIn(sym.scope)) return true;
+        };
+        collectClassMains(this.globalScope);
+        for (const [, sym] of this.specializedClasses) {
+            if (!sym.scope) continue;
+            for (const member of sym.node.members) {
+                if (member.kind === 'MethodDecl' && member.name === 'main' && member.isStatic
+                    && member.body && !member.isExtern
+                    && (!entryModuleSource || member._sourceFile === entryModuleSource)) classMains.push(member);
             }
         }
-        return false;
+
+        const candidates = [...topLevelMains, ...classMains];
+        if (candidates.length === 0) {
+            this.pushError("No se encontró un punto de entrada 'main(...)'.");
+            return;
+        }
+        if (candidates.length > 1) {
+            for (const candidate of candidates) {
+                this.pushError("El programa debe declarar un único punto de entrada 'main(...)'.", candidate);
+            }
+            return;
+        }
+
+        const entryPoint = candidates[0];
+        const paramTypes = entryPoint.params.map(param => this.resolveTypeName(param.type || 'any'));
+        if (paramTypes.length > 1 || (paramTypes.length === 1 && paramTypes[0] !== 'string[]')) {
+            this.pushError("'main' solo puede recibir cero parámetros o un parámetro 'string[]'.", entryPoint);
+        }
+        const returnType = this.resolveTypeName(entryPoint.returnType || 'void');
+        if (returnType !== 'void' && returnType !== 'int') {
+            this.pushError("'main' solo puede retornar 'void' o 'int'.", entryPoint);
+        }
+        entryPoint._entryPoint = true;
     }
 
     computeAbstractness(classSym) {
@@ -959,10 +1357,97 @@ export class SemanticAnalyzer {
     }
 
     registerClassSignatures(node, classSym) {
-        for (const member of node.members) {
+        const previousScope = this.currentScope;
+        const previousSourceFile = this.currentSourceFile;
+        this.currentScope = classSym.scope;
+        this.currentSourceFile = node._sourceFile || '';
+        try {
+            for (const member of node.members) {
             if (member.kind === 'MethodDecl') {
                 const resolvedParamTypes = member.params.map(p => this.resolveTypeName(p.type || 'any'));
+                for (const param of member.params) this.validateTypeAccessibility(param.type || 'any', param);
+                this.validateTypeAccessibility(member.returnType || 'void', member);
+                const exposedVisibility = this.narrowVisibility(classSym.visibility || 'private', member.visibility || 'private');
+                for (const param of member.params) this.validateExposedTypeAccessibility(param.type || 'any', param, exposedVisibility);
+                this.validateExposedTypeAccessibility(member.returnType || 'void', member, exposedVisibility);
                 const sig = this.methodSig(member.name, member.params.length, resolvedParamTypes);
+
+                const attributes = member.attributes || [];
+                const wasmImports = attributes.filter(attribute => attribute.name === 'WasmImport');
+                const wasmExports = attributes.filter(attribute => attribute.name === 'WasmExport');
+                for (const attribute of attributes) {
+                    if (attribute.name !== 'WasmImport' && attribute.name !== 'WasmExport') {
+                        this.pushError(`Atributo '${attribute.name}' no reconocido.`, attribute);
+                    }
+                }
+                if (wasmImports.length > 1 || wasmExports.length > 1) {
+                    this.pushError(`Un método no puede repetir atributos WASM.`, member);
+                }
+
+                const readStringArgs = (attribute, expectedCounts) => {
+                    if (!expectedCounts.includes(attribute.args.length) ||
+                        attribute.args.some(arg => arg.kind !== 'StringLiteral')) {
+                        this.pushError(
+                            `${attribute.name} espera ${expectedCounts.join(' o ')} argumento(s) de texto literal.`,
+                            attribute,
+                        );
+                        return null;
+                    }
+                    return attribute.args.map(arg => arg.value);
+                };
+
+                if (wasmImports.length) {
+                    const values = readStringArgs(wasmImports[0], [2]);
+                    if (values) member.wasmImport = { module: values[0], name: values[1] };
+                }
+                if (wasmExports.length) {
+                    const values = readStringArgs(wasmExports[0], [0, 1]);
+                    if (values) member.wasmExport = values[0] || member.name;
+                }
+
+                if (member.isExtern && !wasmImports.length) {
+                    this.pushError(`Un método extern requiere [WasmImport("module", "name")].`, member);
+                }
+                if (!member.isExtern && wasmImports.length) {
+                    this.pushError(`[WasmImport] solo puede aplicarse a un método extern.`, member);
+                }
+                if (member.isExtern && !member.isStatic) {
+                    this.pushError(`Un método extern debe ser static.`, member);
+                }
+                if (member.isExtern && member.body) {
+                    this.pushError(`Un método extern no puede tener cuerpo.`, member);
+                }
+                if (member.wasmExport && member.isExtern) {
+                    this.pushError(`Un método extern no puede exportarse con [WasmExport].`, member);
+                }
+                if (member.wasmExport && !member.body) {
+                    this.pushError(`[WasmExport] requiere una implementación con cuerpo.`, member);
+                }
+                if ((member.isExtern || member.wasmExport) && !member.isStatic) {
+                    this.pushError(`Los métodos WASM importados/exportados deben ser static.`, member);
+                }
+                if (member.wasmExport) {
+                    if (['memory', '_start', 'main'].includes(member.wasmExport)) {
+                        this.pushError(`El nombre de export '${member.wasmExport}' está reservado por el runtime WASM.`, member);
+                    }
+                    const prior = this.wasmExportNames.get(member.wasmExport);
+                    if (prior) {
+                        this.pushError(`El nombre de export WASM '${member.wasmExport}' ya está usado.`, member);
+                    } else {
+                        this.wasmExportNames.set(member.wasmExport, member);
+                    }
+                }
+                if (member.isExtern || member.wasmExport) {
+                    const supported = new Set(['void', 'int', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'char', 'float', 'double', 'bool', 'string', 'ptr']);
+                    for (const type of [...resolvedParamTypes, this.resolveTypeName(member.returnType || 'void')]) {
+                        if (!supported.has(type)) {
+                            this.pushError(`El tipo '${type}' no tiene una representación WASM externa compatible.`, member);
+                        }
+                    }
+                    if (resolvedParamTypes.includes('void')) {
+                        this.pushError(`Un parámetro WASM no puede tener tipo 'void'.`, member);
+                    }
+                }
 
                 if (classSym.scope.lookupCurrent(sig)) {
                     this.pushError(`El método '${member.name}' con esta firma ya está declarado en '${classSym.name}'.`, member);
@@ -986,7 +1471,7 @@ export class SemanticAnalyzer {
                     }
                 }
 
-                const hasBody = !!member.body;
+                const hasBody = !!member.body || !!member.isExtern;
                 const implicitVirtual = baseIsMethod && baseFound.member.isVirtual;
                 const isVirtual = (member.isVirtual || implicitVirtual || !hasBody) && !member.isStatic;
 
@@ -1004,6 +1489,9 @@ export class SemanticAnalyzer {
                     paramTypes: resolvedParamTypes,
                 });
             } else if (member.kind === 'FieldDecl') {
+                this.validateTypeAccessibility(member.type || 'any', member);
+                this.validateExposedTypeAccessibility(member.type || 'any', member,
+                    this.narrowVisibility(classSym.visibility || 'private', member.visibility || 'private'));
                 if (classSym.scope.lookupCurrent(member.name)) {
                     this.pushError(`El campo '${member.name}' ya está declarado en '${classSym.name}'.`, member);
                 } else {
@@ -1025,6 +1513,9 @@ export class SemanticAnalyzer {
                 }
             } else if (member.kind === 'ConstructorDecl') {
                 const types = member.params.map(p => this.resolveTypeName(p.type || 'any'));
+                for (const param of member.params) this.validateTypeAccessibility(param.type || 'any', param);
+                const exposedVisibility = this.narrowVisibility(classSym.visibility || 'private', member.visibility || 'private');
+                for (const param of member.params) this.validateExposedTypeAccessibility(param.type || 'any', param, exposedVisibility);
                 const key = `__ctor_${member.params.length}_${types.join(',')}`;
                 if (classSym.scope.lookupCurrent(key)) {
                     this.pushError(`'${classSym.name}' ya tiene un constructor con ${member.params.length} parámetro(s) de tipos (${types.join(', ')}).`, member);
@@ -1046,6 +1537,10 @@ export class SemanticAnalyzer {
                     });
                 }
             }
+            }
+        } finally {
+            this.currentScope = previousScope;
+            this.currentSourceFile = previousSourceFile;
         }
     }
 
@@ -1053,9 +1548,11 @@ export class SemanticAnalyzer {
         const previousScope = this.currentScope;
         const previousClass = this.currentClass;
         const previousTypeParams = this.currentTypeParams;
+        const previousSourceFile = this.currentSourceFile;
         this.currentScope = classSym.scope;
         this.currentClass = { name: classSym.name, sym: classSym, scope: classSym.scope, node };
         this.currentTypeParams = null;
+        this.currentSourceFile = node._sourceFile || '';
 
         for (const member of node.members) {
             if (member.kind === 'MethodDecl') {
@@ -1069,6 +1566,7 @@ export class SemanticAnalyzer {
         this.currentScope = previousScope;
         this.currentClass = previousClass;
         this.currentTypeParams = previousTypeParams;
+        this.currentSourceFile = previousSourceFile;
     }
 
     lookupLocalOnly(name) {
@@ -1104,6 +1602,7 @@ export class SemanticAnalyzer {
     isAccessible(member, ownerSym) {
         const vis = member.visibility || 'private';
         if (vis === 'public') return true;
+        if (vis === 'internal') return this.isInternalAccessible(ownerSym.namespaceName);
         if (!this.currentClass) return false;
         const fromSym = this.currentClass.sym;
         if (fromSym === ownerSym) return true;
@@ -1198,21 +1697,13 @@ export class SemanticAnalyzer {
             case 'Program':
                 for (const c of node.body) {
                     try {
-                        if (c.kind === 'UsingDecl') {
-                            if (c.isWildcard) this.usingWildcards.push(c.name);
-                            else this.usingAliases.set(c.parts[c.parts.length - 1], c.parts.join('::'));
-                        } else {
-                            this.visitNode(c);
-                        }
+                        if (c.kind !== 'UsingDecl') this.visitNode(c);
                     } catch (e) { this.errors.push(e); }
                 }
                 return null;
             case 'NamespaceDecl':
                 for (const c of node.body) {
-                    if (c.kind === 'UsingDecl') {
-                        if (c.isWildcard) this.usingWildcards.push(c.name);
-                        else this.usingAliases.set(c.parts[c.parts.length - 1], c.parts.join('::'));
-                    } else this.visitNode(c);
+                    if (c.kind !== 'UsingDecl') this.visitNode(c);
                 }
                 return null;
             case 'ClassDecl': case 'EnumDecl': return null;
@@ -1373,11 +1864,13 @@ export class SemanticAnalyzer {
         const methodScope = new Scope(this.currentScope, 'method');
         const previousScope = this.currentScope;
         const previousMethod = this.currentMethod;
+        const previousSourceFile = this.currentSourceFile;
         const prevLoop = this.loopDepth;
         const prevSwitch = this.switchDepth;
 
         this.currentScope = methodScope;
         this.currentMethod = { name: node.name, returnType: node.returnType || 'void', isStatic: node.isStatic || false };
+        if (node._sourceFile) this.currentSourceFile = node._sourceFile;
         this.loopDepth = 0;
         this.switchDepth = 0;
 
@@ -1397,6 +1890,7 @@ export class SemanticAnalyzer {
         } finally {
             this.currentScope = previousScope;
             this.currentMethod = previousMethod;
+            this.currentSourceFile = previousSourceFile;
             this.loopDepth = prevLoop;
             this.switchDepth = prevSwitch;
         }
@@ -1437,7 +1931,7 @@ export class SemanticAnalyzer {
                 } else if (status === 'inaccessible') {
                     this.pushError(`El constructor por defecto de '${baseSym.name}' no es accesible desde '${className}'.`, node);
                 }
-            }
+                }
         } finally {
             this.currentScope = previousScope;
             this.currentMethod = previousMethod;
@@ -1474,7 +1968,13 @@ export class SemanticAnalyzer {
             this.pushError(`La variable local '${name}' ya ha sido declarada en este ámbito.`, node);
             return node.type || 'any';
         }
+        const shadowedLocal = this.lookupLocalOnly(name);
+        if (shadowedLocal && (shadowedLocal.isOwned || node.isOwned)) {
+            this.pushError(`No se puede sombrear '${name}' cuando una de las variables es 'owned'.`, node);
+            return node.type || 'any';
+        }
         let declaredType = node.type || 'any';
+        this.validateTypeAccessibility(declaredType, node);
 
         if (declaredType === 'auto') {
             this.pushError(
@@ -1507,7 +2007,55 @@ export class SemanticAnalyzer {
             }
         }
 
-        this.currentScope.define(name, { kind: 'VarDecl', type: declaredType, isConst: node.isConst || false });
+        const local = {
+            kind: 'VarDecl',
+            name,
+            type: declaredType,
+            isConst: node.isConst || false,
+            isOwned: !!node.isOwned,
+            ownedState: node.isOwned ? 'uninitialized' : null,
+        };
+        this.currentScope.define(name, local);
+
+        if (node.isOwned) {
+            if (this.currentMethod?._isLambda) {
+                this.pushError(`Las variables 'owned' no se admiten dentro de lambdas todavía.`, node);
+                return declaredType;
+            }
+            const ownedType = this.lookupClassByFullName(this.resolveTypeName(declaredType));
+            if (!ownedType || ownedType.kind !== 'ClassDecl' || ownedType.isStruct || ownedType.isInterface) {
+                this.pushError(`'owned' solo admite tipos de clase; '${declaredType}' no es una clase administrada.`, node);
+                return declaredType;
+            }
+            node._resolvedOwnedType = ownedType.name;
+            local.type = ownedType.name;
+            if (!node.value || (node.value.kind !== 'NewExpr' && node.value.kind !== 'Identifier')) {
+                this.pushError(`Una variable 'owned' debe inicializarse con 'new' o transferirse desde otra variable 'owned'.`, node);
+                if (node.value) this.visitNode(node.value);
+                return declaredType;
+            }
+            if (node.value.kind === 'Identifier') {
+                const source = this.lookupLocalOnly(node.value.name);
+                if (!source?.isOwned) {
+                    this.pushError(`No se puede copiar '${node.value.name}' a '${name}': la fuente debe ser una variable 'owned'.`, node.value);
+                    this.visitNode(node.value);
+                    return declaredType;
+                }
+                this.ensureOwnedAvailable(source, node.value);
+                node.value._ownedMoveSource = node.value.name;
+            }
+            const valueType = this.visitExprWithTarget(node.value, declaredType);
+            if (valueType && valueType !== 'error' && this.resolveTypeName(declaredType) !== this.resolveTypeName(valueType)) {
+                this.pushError(`Una variable 'owned ${declaredType}' solo puede poseer exactamente ese tipo; se obtuvo '${valueType}'.`, node);
+                return declaredType;
+            }
+            if (node.value.kind === 'Identifier') {
+                const source = this.lookupLocalOnly(node.value.name);
+                if (source?.isOwned) source.ownedState = 'moved';
+            }
+            local.ownedState = 'valid';
+            return declaredType;
+        }
 
         if (!node.value && !declaredType.endsWith('[]') && !isFnPtrType(declaredType)) {
             const sym = this.lookupClassByFullName(this.resolveTypeName(declaredType));
@@ -1522,6 +2070,7 @@ export class SemanticAnalyzer {
         }
 
         if (node.value) {
+            this.rejectOwnedEscape(node.value, 'copiar');
             const valueType = this.visitExprWithTarget(node.value, declaredType);
             if (valueType && valueType !== 'error' && !this.canAssignType(declaredType, valueType, node.value)) {
                 this.pushError(`No se puede inicializar '${name}' de tipo '${declaredType}' con un valor de tipo '${valueType}'.`, node);
@@ -1531,7 +2080,10 @@ export class SemanticAnalyzer {
     }
 // analyzeAssignment(node) {
     analyzeIf(node) {
+        const before = this.snapshotOwnedStates();
+        const outcomes = [];
         for (const branch of node.branches) {
+            this.restoreOwnedStates(before);
             const condType = this.visitNode(branch.condition);
             if (condType && condType !== 'error' && condType !== 'bool' && condType !== 'any') {
                 this.pushError(`La condición del 'if' debe ser de tipo 'bool', se obtuvo '${condType}'.`, branch.condition);
@@ -1539,12 +2091,18 @@ export class SemanticAnalyzer {
             this.currentScope = new Scope(this.currentScope, 'block');
             this.visitNode(branch.thenStmt);
             this.currentScope = this.currentScope.parent;
+            outcomes.push(this.snapshotOwnedStates());
         }
+        this.restoreOwnedStates(before);
         if (node.elseStmt) {
             this.currentScope = new Scope(this.currentScope, 'block');
             this.visitNode(node.elseStmt);
             this.currentScope = this.currentScope.parent;
+            outcomes.push(this.snapshotOwnedStates());
+        } else {
+            outcomes.push(before);
         }
+        this.mergeOwnedStates(outcomes);
         return null;
     }
 
@@ -1553,10 +2111,12 @@ export class SemanticAnalyzer {
         if (condType && condType !== 'error' && condType !== 'bool' && condType !== 'any') {
             this.pushError(`La condición del 'while' debe ser de tipo 'bool', se obtuvo '${condType}'.`, node.condition);
         }
+        const before = this.snapshotOwnedStates();
         this.currentScope = new Scope(this.currentScope, 'block');
         this.loopDepth++;
         try { this.visitNode(node.body); }
         finally { this.loopDepth--; this.currentScope = this.currentScope.parent; }
+        this.mergeOwnedStates([before, this.snapshotOwnedStates()]);
         return null;
     }
 
@@ -1571,14 +2131,18 @@ export class SemanticAnalyzer {
                     this.pushError(`La condición del 'for' debe ser de tipo 'bool', se obtuvo '${condType}'.`, node.condition);
                 }
             }
-            if (node.update) this.visitNode(node.update);
+            const beforeBody = this.snapshotOwnedStates();
             this.visitNode(node.body);
+            if (node.update) this.visitNode(node.update);
+            this.mergeOwnedStates([beforeBody, this.snapshotOwnedStates()]);
         } finally { this.loopDepth--; this.currentScope = this.currentScope.parent; }
         return null;
     }
 
     analyzeSwitch(node) {
         const exprType = this.visitNode(node.expr);
+        const before = this.snapshotOwnedStates();
+        const outcomes = [];
         const exprSym = exprType ? this.lookupClassByFullName(this.resolveTypeName(exprType)) : null;
         const exprIsEnum = exprSym && exprSym.kind === 'EnumDecl';
 
@@ -1596,6 +2160,7 @@ export class SemanticAnalyzer {
         this.switchDepth++;
         try {
             for (const c of node.cases) {
+                this.restoreOwnedStates(before);
                 if (c.values === null) {
                     if (defaultSeen) this.pushError(`Múltiples 'default' en el mismo 'switch'.`, c);
                     defaultSeen = true;
@@ -1619,8 +2184,11 @@ export class SemanticAnalyzer {
                 try {
                     for (const stmt of c.statements) this.visitNode(stmt);
                 } finally { this.currentScope = this.currentScope.parent; }
+                outcomes.push(this.snapshotOwnedStates());
             }
         } finally { this.switchDepth--; }
+        if (!defaultSeen) outcomes.push(before);
+        this.mergeOwnedStates(outcomes);
         return null;
     }
 
@@ -1652,6 +2220,7 @@ export class SemanticAnalyzer {
 
         let exprType = null;
         if (node.expr) {
+            this.rejectOwnedEscape(node.expr, 'retornar');
             exprType = this.visitExprWithTarget(node.expr, method.returnType);
         }
 
@@ -1680,7 +2249,103 @@ export class SemanticAnalyzer {
         return null;
     }
 
-    analyzeDelete(node) { this.resolveLValueType(node.target); return null; }
+    analyzeDelete(node) {
+        const owner = this.ownedLocalFromExpr(node.target);
+        if (owner && node.target.kind !== 'Identifier') {
+            this.pushError(`No se puede liberar una referencia obtenida desde '${owner.name}': su vida útil depende de su propietario.`, node.target);
+            return 'error';
+        }
+        const type = this.resolveLValueType(node.target);
+        if (node.target.kind === 'Identifier') {
+            const local = this.lookupLocalOnly(node.target.name);
+            if (local?.isOwned) {
+                this.ensureOwnedAvailable(local, node.target);
+                local.ownedState = 'freed';
+                node.target._isOwned = true;
+            }
+        }
+        return type;
+    }
+
+    snapshotOwnedStates() {
+        const states = new Map();
+        let scope = this.currentScope;
+        while (scope && scope.kind !== 'class' && scope.kind !== 'global' && scope.kind !== 'namespace') {
+            for (const local of scope.symbols.values()) {
+                if (local?.isOwned) states.set(local, local.ownedState);
+            }
+            scope = scope.parent;
+        }
+        return states;
+    }
+
+    restoreOwnedStates(states) {
+        for (const [local, state] of states) local.ownedState = state;
+    }
+
+    mergeOwnedStates(outcomes) {
+        if (outcomes.length === 0) return;
+        const locals = new Set(outcomes.flatMap((states) => [...states.keys()]));
+        for (const local of locals) {
+            const states = outcomes.map((outcome) => outcome.get(local) ?? local.ownedState);
+            local.ownedState = states.every((state) => state === states[0]) ? states[0] : 'maybe';
+        }
+    }
+
+    ensureOwnedAvailable(local, node) {
+        if (!local?.isOwned) return false;
+        if (local.ownedState === 'valid') return true;
+        const reason = local.ownedState === 'uninitialized' ? 'todavía no se inicializó' :
+            local.ownedState === 'moved' ? 'se transfirió' :
+            local.ownedState === 'freed' ? 'se liberó' : 'podría haberse liberado o transferido';
+        this.pushError(`No se puede usar '${node.name}': su objeto ${reason}.`, node);
+        return false;
+    }
+
+    rejectOwnedEscape(node, action) {
+        if (!node) return;
+        if (node.kind === 'Identifier') {
+            const local = this.lookupLocalOnly(node.name);
+            if (local?.isOwned) {
+                this.ensureOwnedAvailable(local, node);
+                this.pushError(`No se puede ${action} '${node.name}': la propiedad 'owned' solo puede transferirse a otra variable 'owned'.`, node);
+            }
+            return;
+        }
+        if (node.kind === 'MemberAccess') return;
+        if (node.kind === 'Call') {
+            for (const argument of node.args || []) this.rejectOwnedEscape(argument, action);
+            return;
+        }
+        if (Array.isArray(node)) {
+            for (const child of node) this.rejectOwnedEscape(child, action);
+            return;
+        }
+        if (typeof node === 'object') {
+            for (const [key, child] of Object.entries(node)) {
+                if (key === 'kind' || key === 'line' || key === 'column' || key.startsWith('_')) continue;
+                if (child && typeof child === 'object') this.rejectOwnedEscape(child, action);
+            }
+        }
+    }
+
+    ownedLocalFromExpr(node) {
+        if (!node) return null;
+        if (node.kind === 'Identifier') {
+            const local = this.lookupLocalOnly(node.name);
+            return local?.isOwned ? local : null;
+        }
+        if (node.kind === 'MemberAccess') return this.ownedLocalFromExpr(node.object);
+        if (node.kind === 'IndexExpr') return this.ownedLocalFromExpr(node.array);
+        return null;
+    }
+
+    isOwnedReferenceType(type) {
+        if (!type || type === 'void') return false;
+        if (type === 'any' || type === 'ptr' || type === 'string' || isArrayType(type) || isFnPtrType(type)) return true;
+        const sym = this.lookupClassByFullName(this.resolveTypeName(type));
+        return !!sym && (sym.kind === 'ClassDecl' || sym.kind === 'InterfaceDecl') && !sym.isStruct;
+    }
 
     resolveLValueType(target) {
         if (target.kind === 'Identifier') {
@@ -1703,6 +2368,10 @@ export class SemanticAnalyzer {
 
             const globalFound = this.lookupGlobalClassMember(target.name);
             if (globalFound) {
+                if (!this.isAccessible(globalFound.member, globalFound.owner)) {
+                    this.pushError(`El miembro '${target.name}' de la clase '${globalFound.owner.name}' es '${globalFound.member.visibility || 'private'}' y no es accesible desde ${this.describeContext()}.`, target);
+                    return 'error';
+                }
                 if (globalFound.member.isConst) {
                     this.pushError(`No se puede modificar el campo 'const' '${target.name}'.`, target);
                     return 'error';
@@ -1719,14 +2388,14 @@ export class SemanticAnalyzer {
         if (target.kind === 'MemberAccess') {
             if (target.object.kind === 'Identifier') {
                 let nm = target.object.name;
-                if (this.usingAliases.has(nm)) nm = this.usingAliases.get(nm);
+                nm = this.currentUsingAliases().get(nm) || nm;
                 const es = this.resolveQualified([nm]) || this.resolveQualifiedFrom(this.globalScope, [nm]);
                 if (es && es.kind === 'EnumDecl') {
                     this.pushError(`No se puede asignar a '${target.object.name}.${target.property}': es un miembro de enum (constante).`, target);
                     return 'error';
                 }
             }
-            return this.analyzeMemberAccess(target);
+            return this.analyzeMemberAccess(target, true);
         }
         if (target.kind === 'IndexExpr') return this.analyzeIndexExpr(target);
         if (target.kind === 'QualifiedName') return this.analyzeQualifiedName(target);
@@ -1742,6 +2411,48 @@ export class SemanticAnalyzer {
         const targetType = this.resolveLValueType(node.target);
         if (targetType === 'error') { this.visitNode(node.expr); return 'error'; }
 
+        const target = node.target.kind === 'Identifier' ? this.lookupLocalOnly(node.target.name) : null;
+        const source = node.expr.kind === 'Identifier' ? this.lookupLocalOnly(node.expr.name) : null;
+        const owner = node.target.kind === 'MemberAccess' || node.target.kind === 'IndexExpr'
+            ? this.ownedLocalFromExpr(node.target)
+            : null;
+        if (owner && this.isOwnedReferenceType(targetType)) {
+            this.pushError(`No se puede almacenar '${targetType}' dentro de '${owner.name}': la propiedad anidada no está soportada.`, node.target);
+            this.visitNode(node.expr);
+            return 'error';
+        }
+        if (source?.isOwned && !target?.isOwned) {
+            this.pushError(`No se puede copiar '${node.expr.name}': el valor 'owned' debe moverse a otra variable 'owned' o liberarse.`, node.expr);
+            this.ensureOwnedAvailable(source, node.expr);
+            return 'error';
+        }
+        if (target?.isOwned) {
+            if (target.ownedState === 'valid' || target.ownedState === 'maybe') {
+                this.pushError(`No se puede sobrescribir '${node.target.name}' mientras todavía posee un objeto. Libéralo primero.`, node.target);
+                if (source?.isOwned) this.ensureOwnedAvailable(source, node.expr);
+                else this.visitNode(node.expr);
+                return 'error';
+            }
+            if (node.expr.kind !== 'NewExpr' && !source?.isOwned) {
+                this.pushError(`Una variable 'owned' solo puede recibir un objeto creado con 'new' o movido desde otra variable 'owned'.`, node.expr);
+                this.visitNode(node.expr);
+                return 'error';
+            }
+            if (source?.isOwned) {
+                this.ensureOwnedAvailable(source, node.expr);
+                node.expr._ownedMoveSource = node.expr.name;
+            }
+            const valueType = this.visitExprWithTarget(node.expr, target.type);
+            if (valueType && valueType !== 'error' && this.resolveTypeName(target.type) !== this.resolveTypeName(valueType)) {
+                this.pushError(`Una variable 'owned ${target.type}' solo puede poseer exactamente ese tipo; se obtuvo '${valueType}'.`, node.target);
+                return 'error';
+            }
+            if (source?.isOwned) source.ownedState = 'moved';
+            target.ownedState = 'valid';
+            return targetType;
+        }
+
+        this.rejectOwnedEscape(node.expr, 'copiar');
         const valueType = this.visitExprWithTarget(node.expr, targetType);
 
         if (valueType && valueType !== 'error' && !this.canAssignType(targetType, valueType, node.expr)) {
@@ -1766,7 +2477,15 @@ export class SemanticAnalyzer {
         return targetType;
     }
 
-    analyzeAddressOfExpr(node) { this.resolveLValueType(node.target); return 'ptr'; }
+    analyzeAddressOfExpr(node) {
+        this.resolveLValueType(node.target);
+        const owner = this.ownedLocalFromExpr(node.target);
+        if (owner) {
+            this.ensureOwnedAvailable(owner, node.target);
+            this.pushError(`No se puede obtener un puntero sin propietario desde '${owner.name}'.`, node);
+        }
+        return 'ptr';
+    }
 
     analyzeIndexExpr(node) {
         const arrType = this.visitNode(node.array);
@@ -1863,6 +2582,7 @@ export class SemanticAnalyzer {
         if (objectExpr.kind === 'Identifier') {
             const local = this.lookupLocalOnly(objectExpr.name);
             if (local) {
+                if (local.isOwned) this.ensureOwnedAvailable(local, objectExpr);
                 const typeName = local.kind === 'ClassDecl' ? local.name : (local.type || 'any');
                 if (typeName && typeName !== 'any' && typeName !== 'error') {
                     const classSym = this.lookupClassByFullName(this.resolveTypeName(typeName));
@@ -1884,6 +2604,11 @@ export class SemanticAnalyzer {
                     }
                     return null;
                 }
+                const qualified = this.resolveQualified([objectExpr.name]) ||
+                    this.resolveQualifiedFrom(this.globalScope, [objectExpr.name]);
+                if (qualified && qualified.kind === 'ClassDecl') {
+                    return { className: qualified.name, sym: qualified };
+                }
             }
             const globalFound = this.lookupGlobalClassMember(objectExpr.name);
             if (globalFound && globalFound.member.kind === 'FieldDecl') {
@@ -1901,9 +2626,10 @@ export class SemanticAnalyzer {
         let objType = null;
         if (objectExpr.kind === 'Identifier') {
             let name = objectExpr.name;
-            if (this.usingAliases.has(name)) name = this.usingAliases.get(name);
+            const alias = this.currentUsingAliases().get(name);
+            if (alias) name = alias;
             else if (!name.includes('::')) {
-                for (const ns of this.usingWildcards) {
+                for (const ns of this.currentUsingWildcards()) {
                     const candidate = `${ns}::${name}`;
                     if (this.lookupClassByFullName(candidate)) {
                         name = candidate;
@@ -1922,7 +2648,7 @@ export class SemanticAnalyzer {
         return { className: objType, sym: classSym };
     }
 // analyzeReturn
-    analyzeMemberAccess(node) {
+    analyzeMemberAccess(node, allowOwnedFieldWrite = false) {
         if (node.property === 'length') {
             const objType = this.visitNode(node.object);
             if (objType === 'string' || isArrayType(objType)) return 'int';
@@ -1931,7 +2657,7 @@ export class SemanticAnalyzer {
 
         if (node.object.kind === 'Identifier' && !this.lookupLocalOnly(node.object.name)) {
             let nsName = node.object.name;
-            if (this.usingAliases.has(nsName)) nsName = this.usingAliases.get(nsName);
+            nsName = this.currentUsingAliases().get(nsName) || nsName;
             const nsSym = this.currentScope.lookup(nsName) || this.globalScope.lookup(nsName);
             if (nsSym && nsSym.kind === 'NamespaceDecl' && nsSym.scope) {
                 const inner = nsSym.scope.lookupCurrent(node.property);
@@ -1940,6 +2666,10 @@ export class SemanticAnalyzer {
                     return 'error';
                 }
                 if (inner.kind === 'ClassDecl' || inner.kind === 'EnumDecl' || inner.kind === 'NamespaceDecl') {
+                    if ((inner.kind === 'ClassDecl' || inner.kind === 'EnumDecl') && !this.isTypeAccessible(inner)) {
+                        this.pushError(`El tipo '${inner.name}' es '${inner.visibility}' y no es accesible desde este namespace o archivo.`, node);
+                        return 'error';
+                    }
                     return inner.name;
                 }
                 if (inner.kind === 'MethodDecl') return inner.returnType || 'any';
@@ -1949,9 +2679,13 @@ export class SemanticAnalyzer {
 
         if (node.object.kind === 'Identifier') {
             let name = node.object.name;
-            if (this.usingAliases.has(name)) name = this.usingAliases.get(name);
+            name = this.currentUsingAliases().get(name) || name;
             const enumSym = this.resolveQualified([name]) || this.resolveQualifiedFrom(this.globalScope, [name]);
             if (enumSym && enumSym.kind === 'EnumDecl') {
+                if (!this.isTypeAccessible(enumSym)) {
+                    this.pushError(`El tipo '${enumSym.name}' es '${enumSym.visibility}' y no es accesible desde este namespace o archivo.`, node);
+                    return 'error';
+                }
                 if (!enumSym.members.has(node.property)) {
                     this.pushError(`El enum '${enumSym.name}' no tiene el miembro '${node.property}'.`, node);
                     return 'error';
@@ -1978,7 +2712,13 @@ export class SemanticAnalyzer {
             this.pushError(`El miembro '${node.property}' de la clase '${found.owner.name}' es '${found.member.visibility || 'private'}' y no es accesible desde ${this.describeContext()}.`, node);
             return 'error';
         }
-        return found.member.type || 'any';
+        const memberType = found.member.type || 'any';
+        const owner = this.ownedLocalFromExpr(node.object);
+        if (owner && this.isOwnedReferenceType(memberType) && !allowOwnedFieldWrite) {
+            this.pushError(`No se puede obtener '${memberType}' desde '${owner.name}': la referencia podría sobrevivir al propietario.`, node);
+            return 'error';
+        }
+        return memberType;
     }
 
     analyzeCall(node) {
@@ -1993,6 +2733,7 @@ export class SemanticAnalyzer {
 
         const structLitIndices: number[] = [];
         const argTypes = args.map((a, i) => {
+            this.rejectOwnedEscape(a, 'pasar como argumento');
             if (a.kind === 'StructLiteral' && !a._targetType) {
                 structLitIndices.push(i);
                 return 'any';
@@ -2002,6 +2743,24 @@ export class SemanticAnalyzer {
         if (argTypes.some(t => t === 'error')) return 'error';
 
         if (callee.kind === 'QualifiedName') {
+            const topLevelCandidates = this.lookupQualifiedTopLevelMethods(callee.parts);
+            if (topLevelCandidates.length > 0) {
+                const resolved = this.resolveOverload(topLevelCandidates, argTypes, args);
+                if (resolved.status !== 'ok') {
+                    this.pushError(resolved.status === 'ambiguous'
+                        ? `Llamada a '${callee.parts.join('::')}' ambigua: múltiples sobrecargas compatibles.`
+                        : `No hay sobrecarga de '${callee.parts.join('::')}' compatible con (${argTypes.join(', ')}).`, node);
+                    return 'error';
+                }
+                const candidate = resolved.candidate;
+                if (!this.isTopLevelFunctionAccessible(candidate.member, candidate.owner)) {
+                    this.pushError(`La función '${callee.parts.join('::')}' es '${candidate.member.visibility}' y no es accesible desde ${this.describeContext()}.`, callee);
+                    return 'error';
+                }
+                node._resolvedTopLevelFunction = candidate.member.node;
+                if (structLitIndices.length > 0) this.resolveStructLiteralArgs(args, candidate.member.paramTypes, structLitIndices);
+                return candidate.member.returnType || 'any';
+            }
             const sym = this.resolveQualified(callee.parts) ||
                         this.resolveQualifiedFrom(this.globalScope, callee.parts);
             if (!sym) {
@@ -2011,6 +2770,16 @@ export class SemanticAnalyzer {
             if (sym.kind !== 'MethodDecl') {
                 this.pushError(`'${callee.parts.join('::')}' no es un método o función.`, callee);
                 return 'error';
+            }
+            if (sym.topLevel) {
+                const ownerScope = this.resolveQualified(callee.parts.slice(0, -1))?.scope || this.globalScope;
+                if (!this.isTopLevelFunctionAccessible(sym, ownerScope)) {
+                    this.pushError(`La función '${callee.parts.join('::')}' es '${sym.visibility}' y no es accesible desde ${this.describeContext()}.`, callee);
+                    return 'error';
+                }
+                node._resolvedTopLevelFunction = sym.node;
+                if (structLitIndices.length > 0) this.resolveStructLiteralArgs(args, sym.paramTypes || [], structLitIndices);
+                return sym.returnType || 'any';
             }
             if (!sym.isVariadic && sym.paramCount !== undefined && sym.paramCount !== args.length) {
                 this.pushError(`'${callee.parts.join('::')}' espera ${sym.paramCount} argumento(s), se pasaron ${args.length}.`, node);
@@ -2052,16 +2821,9 @@ export class SemanticAnalyzer {
             if (this.currentClass) {
                 candidates.push(...this.lookupMethods(this.currentClass.sym, callee.name));
             }
-            const globalFn = this.globalScope.lookupCurrent(callee.name);
-            if (globalFn && globalFn.kind === 'MethodDecl') {
-                candidates.push({ member: globalFn, owner: null });
-            }
-            const globalClassSym = this.globalScope.lookupCurrent('Global');
-            if (globalClassSym && globalClassSym.kind === 'ClassDecl' && globalClassSym.scope) {
-                for (const c of this.lookupMethods(globalClassSym, callee.name)) {
-                    if (!candidates.some(x => x.member === c.member)) candidates.push(c);
-                }
-            }
+            const topLevelCandidates = this.lookupTopLevelMethods(callee.name);
+            candidates.push(...topLevelCandidates);
+            candidates.push(...this.lookupGlobalClassMethods(callee.name));
 
             if (candidates.length === 0) {
                 this.pushError(`Llamada a '${callee.name}()' no declarada.`, callee);
@@ -2078,6 +2840,15 @@ export class SemanticAnalyzer {
                 return 'error';
             }
             const m = resolved.candidate.member;
+            if (resolved.candidate.isTopLevel) {
+                if (!this.isTopLevelFunctionAccessible(m, resolved.candidate.owner)) {
+                    this.pushError(`La función '${callee.name}' es '${m.visibility}' y no es accesible desde ${this.describeContext()}.`, callee);
+                    return 'error';
+                }
+                node._resolvedTopLevelFunction = m.node;
+                if (structLitIndices.length > 0) this.resolveStructLiteralArgs(args, m.paramTypes, structLitIndices);
+                return m.returnType || 'any';
+            }
             if (resolved.candidate.owner) {
                 if (!this.isAccessible(m, resolved.candidate.owner)) {
                     this.pushError(`El método '${callee.name}' de '${resolved.candidate.owner.name}' es '${m.visibility || 'private'}' y no es accesible desde ${this.describeContext()}.`, callee);
@@ -2125,12 +2896,18 @@ export class SemanticAnalyzer {
                 this.pushError(`El método '${callee.property}' de '${resolved.candidate.owner.name}' es '${m.visibility || 'private'}' y no es accesible desde ${this.describeContext()}.`, callee);
                 return 'error';
             }
+            const ownedReceiver = this.ownedLocalFromExpr(callee.object);
+            const returnType = m.returnType || 'any';
+            if (ownedReceiver && this.isOwnedReferenceType(returnType)) {
+                this.pushError(`No se puede obtener '${returnType}' desde '${ownedReceiver.name}': la referencia podría sobrevivir al propietario.`, node);
+                return 'error';
+            }
             node._resolvedMethodSig = this.methodSig(callee.property, m.paramCount, m.paramTypes);
             node._resolvedMethodClass = resolved.candidate.owner.name;
             if (structLitIndices.length > 0) {
                 this.resolveStructLiteralArgs(args, m.paramTypes, structLitIndices);
             }
-            return m.returnType || 'any';
+            return returnType;
         }
 
         this.pushError(`Expresión no llamable.`, node);
@@ -2203,6 +2980,11 @@ export class SemanticAnalyzer {
             this.pushError(`'${rawName}' no es una clase declarada.`, node);
             return 'error';
         }
+        if (!this.isTypeAccessible(classSym)) {
+            for (const argument of node.args || []) this.visitNode(argument);
+            this.pushError(`El tipo '${rawName}' es '${classSym.visibility}' y no es accesible desde este namespace o archivo.`, node);
+            return 'error';
+        }
         if (classSym.isBuiltin) {
             for (const a of node.args || []) this.visitNode(a);
             this.pushError(`'${rawName}' es un tipo interno del compilador y no puede instanciarse con 'new'.`, node);
@@ -2223,6 +3005,7 @@ export class SemanticAnalyzer {
 
         const structLitIndices: number[] = [];
         const argTypes = (node.args || []).map((a, i) => {
+            this.rejectOwnedEscape(a, 'pasar al constructor');
             if (a.kind === 'StructLiteral' && !a._targetType) {
                 structLitIndices.push(i);
                 return 'any';
@@ -2279,6 +3062,7 @@ export class SemanticAnalyzer {
         const rawElem = typeof node.elementType === 'string'
             ? node.elementType
             : String(node.elementType);
+        this.validateTypeAccessibility(rawElem, node);
 
         if (BUILTIN_TYPES_NO_VOID.has(rawElem) || rawElem === 'ptr' || isFnPtrType(rawElem)) {
             node._resolvedElementType = this.resolveTypeName(rawElem);
@@ -2316,6 +3100,21 @@ export class SemanticAnalyzer {
     }
 
     analyzeQualifiedName(node) {
+        const topLevelMethods = this.lookupQualifiedTopLevelMethods(node.parts);
+        if (topLevelMethods.length > 0) {
+            const accessible = topLevelMethods.filter(candidate => this.isTopLevelFunctionAccessible(candidate.member, candidate.owner));
+            if (accessible.length === 0) {
+                this.pushError(`La función '${node.parts.join('::')}' es '${topLevelMethods[0].member.visibility}' y no es accesible desde ${this.describeContext()}.`, node);
+                return 'error';
+            }
+            if (accessible.length > 1) {
+                this.pushError(`La función '${node.parts.join('::')}' está sobrecargada y no puede usarse como valor sin una firma explícita.`, node);
+                return 'error';
+            }
+            const member = accessible[0].member;
+            node._resolvedTopLevelFunction = member.node;
+            return `fn(${member.paramTypes.join(',')})->${member.returnType}`;
+        }
         const sym = this.resolveQualified(node.parts) ||
                     this.resolveQualifiedFrom(this.globalScope, node.parts);
         if (!sym) {
@@ -2327,10 +3126,20 @@ export class SemanticAnalyzer {
             return 'error';
         }
         if (sym.kind === 'EnumDecl') {
+            if (!this.isTypeAccessible(sym)) {
+                this.pushError(`El tipo '${sym.name}' es '${sym.visibility}' y no es accesible desde este namespace o archivo.`, node);
+                return 'error';
+            }
             this.pushError(`'${node.parts.join('::')}' es un enum, no un valor (usa Color.RED).`, node);
             return 'error';
         }
-        if (sym.kind === 'ClassDecl') return sym.name;
+        if (sym.kind === 'ClassDecl') {
+            if (!this.isTypeAccessible(sym)) {
+                this.pushError(`El tipo '${sym.name}' es '${sym.visibility}' y no es accesible desde este namespace o archivo.`, node);
+                return 'error';
+            }
+            return sym.name;
+        }
         return sym.type || 'any';
     }
 
@@ -2563,6 +3372,11 @@ export class SemanticAnalyzer {
             const local = this.lookupLocalOnly(name);
             if (local) {
                 const t = local.type || 'any';
+                if (local.isOwned) {
+                    this.ensureOwnedAvailable(local, node);
+                    this.pushError(`No se puede capturar '${name}' en una lambda: la propiedad 'owned' no puede escapar de su ámbito.`, node);
+                    continue;
+                }
                 if (!this.isCapturableType(t)) {
                     this.pushError(`No se puede capturar '${name}' de tipo '${t}' en lambda (usa primitivos, string, ptr, enum, class o fn).`, node);
                     continue;
@@ -2646,13 +3460,12 @@ export class SemanticAnalyzer {
 
     analyzeIdentifierUse(node) {
         let name = node.name;
-        if (this.usingAliases.has(name)) {
-            name = this.usingAliases.get(name);
-        }
+        name = this.currentUsingAliases().get(name) || name;
 
         const local = this.lookupLocalOnly(name);
         if (local) {
             if (local.kind === 'ClassDecl') return local.name;
+            if (local.isOwned) this.ensureOwnedAvailable(local, node);
             return local.type || 'any';
         }
         if (this.currentClass) {
@@ -2672,6 +3485,10 @@ export class SemanticAnalyzer {
 
         const globalFound = this.lookupGlobalClassMember(name);
         if (globalFound) {
+            if (!this.isAccessible(globalFound.member, globalFound.owner)) {
+                this.pushError(`El miembro '${name}' de la clase '${globalFound.owner.name}' es '${globalFound.member.visibility || 'private'}' y no es accesible desde ${this.describeContext()}.`, node);
+                return 'error';
+            }
             if (globalFound.member.kind === 'MethodDecl' && globalFound.member.isStatic && globalFound.member.hasBody) {
                 node._resolvedStaticFn = { className: globalFound.owner.name, methodName: name };
                 return `fn(${globalFound.member.paramTypes.join(',')})->${globalFound.member.returnType}`;
@@ -2682,7 +3499,7 @@ export class SemanticAnalyzer {
 // resolveOverload
         let resolvedParts = [name];
         if (!name.includes('::')) {
-            for (const ns of this.usingWildcards) {
+            for (const ns of this.currentUsingWildcards()) {
                 const candidateParts = [ns, name];
                 const symCandidate = this.resolveQualified(candidateParts) || this.resolveQualifiedFrom(this.globalScope, candidateParts);
                 if (symCandidate) {
@@ -2696,7 +3513,13 @@ export class SemanticAnalyzer {
 
         const sym = this.resolveQualified(resolvedParts) || this.resolveQualifiedFrom(this.globalScope, resolvedParts);
         if (sym) {
-            if (sym.kind === 'ClassDecl' || sym.kind === 'EnumDecl') return sym.name;
+            if (sym.kind === 'ClassDecl' || sym.kind === 'EnumDecl') {
+                if (!this.isTypeAccessible(sym)) {
+                    this.pushError(`El tipo '${sym.name}' es '${sym.visibility}' y no es accesible desde este namespace o archivo.`, node);
+                    return 'error';
+                }
+                return sym.name;
+            }
             if (sym.kind === 'NamespaceDecl') {
                 this.pushError(`'${name}' es un namespace, no un valor.`, node);
                 return 'error';
@@ -2705,6 +3528,21 @@ export class SemanticAnalyzer {
                 return `fn(${sym.paramTypes.join(',')})->${sym.returnType}`;
             }
             return sym.type || 'any';
+        }
+        const nameParts = name.split('::');
+        const topLevelMethods = nameParts.length > 1
+            ? this.lookupQualifiedTopLevelMethods(nameParts)
+            : this.lookupTopLevelMethods(name);
+        const accessibleTopLevelMethods = topLevelMethods
+            .filter(candidate => this.isTopLevelFunctionAccessible(candidate.member, candidate.owner));
+        if (accessibleTopLevelMethods.length === 1) {
+            const member = accessibleTopLevelMethods[0].member;
+            node._resolvedTopLevelFunction = member.node;
+            return `fn(${member.paramTypes.join(',')})->${member.returnType}`;
+        }
+        if (accessibleTopLevelMethods.length > 1) {
+            this.pushError(`La función '${name}' está sobrecargada y no puede usarse como valor sin una firma explícita.`, node);
+            return 'error';
         }
 // canAssignType(targetType, sourceType, sourceNode = null) {
         for (const [, clsSym] of this.globalScope.symbols) {

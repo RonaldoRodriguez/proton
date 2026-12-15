@@ -9,8 +9,8 @@ const COMPOUND_OPS: Record<string, string> = {
 };
 
 const STMT_STARTERS = ['if', 'while', 'for', 'switch', 'return', 'break', 'continue', 'delete'];
-const CLASS_MODIFIERS = ['public', 'private', 'protected', 'static', 'virtual', 'override'];
-const TOPLEVEL_MODIFIERS = ['public', 'private', 'protected', 'static', 'const', 'virtual', 'override'];
+const CLASS_MODIFIERS = ['public', 'private', 'protected', 'internal', 'static', 'virtual', 'override', 'extern'];
+const TOPLEVEL_MODIFIERS = ['public', 'private', 'protected', 'internal', 'static', 'const', 'virtual', 'override', 'extern'];
 
 function decodeStringEscapes(raw: string): string {
     let out = '';
@@ -122,7 +122,7 @@ export class Parser {
             if (level === 'top' && tok.kind === 'keyword' &&
                 (tok.lexeme === 'include' || tok.lexeme === 'import' || tok.lexeme === 'using' ||
                  tok.lexeme === 'class' || tok.lexeme === 'struct' || tok.lexeme === 'enum' ||
-                 tok.lexeme === 'interface' || tok.lexeme === 'abstract' ||
+                 tok.lexeme === 'interface' || tok.lexeme === 'abstract' || tok.lexeme === 'final' || tok.lexeme === 'sealed' ||
                  tok.lexeme === 'namespace' ||
                  TOPLEVEL_MODIFIERS.includes(tok.lexeme) ||
                  BUILTIN_TYPES.includes(tok.lexeme))) return;
@@ -282,27 +282,103 @@ export class Parser {
         throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Sintaxis de import inválida`);
     }
 
+    parseAttributes() {
+        const attributes = [];
+        while (this.match('lbrack')) {
+            const start = this.previous();
+            const name = this.consume('identifier', undefined, 'Se esperaba el nombre del atributo').lexeme;
+            const args = [];
+            if (this.match('lparen')) {
+                if (!this.check('rparen')) {
+                    do {
+                        args.push(this.parseExpression());
+                    } while (this.match('comma'));
+                }
+                this.consume('rparen', ')', "Se esperaba ')' al cerrar los argumentos del atributo");
+            }
+            this.consume('rbrack', ']', "Se esperaba ']' al cerrar el atributo");
+            attributes.push(this.at({ name, args }, start));
+        }
+        return attributes;
+    }
+
     isTopLevelMemberStart() {
         const t = this.peek();
         if (t.kind === 'keyword' && TOPLEVEL_MODIFIERS.includes(t.lexeme)) return true;
         return this.isTypeName();
     }
 
+    isTopLevelTypeDeclStart() {
+        let offset = 0;
+        while (['public', 'private', 'protected', 'internal', 'final', 'sealed'].includes(this.tokens[this.pos + offset]?.lexeme)) {
+            offset++;
+        }
+        const token = this.tokens[this.pos + offset];
+        return token?.kind === 'keyword' && ['abstract', 'class', 'struct', 'enum', 'interface'].includes(token.lexeme);
+    }
+
+    parseTopLevelTypeDecl() {
+        let visibility = 'private';
+        let isFinal = false;
+        while (true) {
+            if (['public', 'private', 'protected', 'internal'].some(modifier => this.check('keyword', modifier))) {
+                visibility = this.advance().lexeme;
+            } else if (this.match('keyword', 'final') || this.match('keyword', 'sealed')) {
+                isFinal = true;
+            } else {
+                break;
+            }
+        }
+        if (visibility === 'protected') {
+            const tok = this.previous();
+            throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] 'protected' solo puede usarse en miembros de una clase.`);
+        }
+
+        let declaration;
+        if (this.match('keyword', 'abstract')) {
+            this.consume('keyword', 'class', "Se esperaba 'class' después de 'abstract'");
+            declaration = this.parseClassDecl(false, true, visibility, isFinal);
+        } else if (this.match('keyword', 'class')) {
+            declaration = this.parseClassDecl(false, false, visibility, isFinal);
+        } else if (this.match('keyword', 'struct')) {
+            if (isFinal) throw new Error("'final' solo puede aplicarse a una clase.");
+            declaration = this.parseStructDecl(visibility);
+        } else if (this.match('keyword', 'enum')) {
+            if (isFinal) throw new Error("'final' solo puede aplicarse a una clase.");
+            declaration = this.parseEnumDecl(visibility);
+        } else if (this.match('keyword', 'interface')) {
+            if (isFinal) throw new Error("Una interface no puede ser 'final'.");
+            declaration = this.parseClassDecl(true, true, visibility);
+        } else {
+            const tok = this.peek();
+            throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba una declaración de tipo.`);
+        }
+        declaration.visibility = visibility;
+        return declaration;
+    }
+
     parseTopLevelMember() {
-        let isStatic = false, isVirtual = false, isOverride = false, isConst = false;
-        let visibility = 'public';
+        const attributes = this.parseAttributes();
+        let isStatic = true, isVirtual = false, isOverride = false, isConst = false, isExtern = false;
+        let visibility = 'private';
 
         while (this.check('keyword', 'static') || this.check('keyword', 'const') ||
                this.check('keyword', 'public') || this.check('keyword', 'private') ||
-               this.check('keyword', 'protected') || this.check('keyword', 'virtual') ||
-               this.check('keyword', 'override')) {
+               this.check('keyword', 'protected') || this.check('keyword', 'internal') || this.check('keyword', 'virtual') ||
+               this.check('keyword', 'override') || this.check('keyword', 'extern')) {
             const mod = this.advance().lexeme;
             if (mod === 'static') isStatic = true;
             else if (mod === 'const') isConst = true;
             else if (mod === 'virtual') isVirtual = true;
             else if (mod === 'override') isOverride = true;
+            else if (mod === 'extern') isExtern = true;
             else visibility = mod;
             if (this.check('operator', ':')) this.advance();
+        }
+
+        if (visibility === 'protected') {
+            const tok = this.previous();
+            throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] 'protected' solo puede usarse en miembros de una clase.`);
         }
 
         if (!this.isTypeName()) {
@@ -313,7 +389,13 @@ export class Parser {
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del método o variable');
 
         if (this.check('lparen', '(')) {
-            return this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok);
+            const method = this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok, isExtern, attributes);
+            method._topLevelFunction = true;
+            return method;
+        }
+
+        if (isExtern || attributes.length > 0) {
+            throw new Error(`[SyntaxError] [${nameTok.line}:${nameTok.column}] extern y los atributos WASM solo pueden aplicarse a métodos.`);
         }
 
         return this.parseClassFieldDecl(visibility, isStatic, isConst, declaredType, nameTok);
@@ -324,18 +406,12 @@ export class Parser {
         while (!this.isAtEnd() && !this.check('eof')) {
             const before = this.pos;
             try {
-                if (this.match('keyword', 'include')) body.push(this.parseIncludeDecl());
+                if (this.check('lbrack')) body.push(this.parseTopLevelMember());
+                else if (this.match('keyword', 'include')) body.push(this.parseIncludeDecl());
                 else if (this.match('keyword', 'import')) body.push(this.parseImportDecl());
                 else if (this.match('keyword', 'using')) body.push(this.parseUsingDecl());
                 else if (this.match('keyword', 'namespace')) body.push(this.parseNamespace());
-                else if (this.match('keyword', 'abstract')) {
-                    this.consume('keyword', 'class', "Se esperaba 'class' después de 'abstract'");
-                    body.push(this.parseClassDecl(false, true));
-                }
-                else if (this.match('keyword', 'class')) body.push(this.parseClassDecl(false, false));
-                else if (this.match('keyword', 'struct')) body.push(this.parseStructDecl());
-                else if (this.match('keyword', 'enum')) body.push(this.parseEnumDecl());
-                else if (this.match('keyword', 'interface')) body.push(this.parseClassDecl(true, true));
+                else if (this.isTopLevelTypeDeclStart()) body.push(this.parseTopLevelTypeDecl());
                 else if (this.isTopLevelMemberStart()) body.push(this.parseTopLevelMember());
                 else {
                     const tok = this.peek();
@@ -352,23 +428,40 @@ export class Parser {
 
     parseNamespace() {
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del namespace');
+        if (this.match('semicolon')) {
+            const body = [];
+            while (!this.isAtEnd()) {
+                const before = this.pos;
+                try {
+                    if (this.isTopLevelTypeDeclStart()) body.push(this.parseTopLevelTypeDecl());
+                    else if (this.check('lbrack') || this.isTopLevelMemberStart()) body.push(this.parseTopLevelMember());
+                    else if (this.match('keyword', 'include')) body.push(this.parseIncludeDecl());
+                    else if (this.match('keyword', 'import')) body.push(this.parseImportDecl());
+                    else if (this.match('keyword', 'using')) body.push(this.parseUsingDecl());
+                    else if (this.match('keyword', 'namespace')) body.push(this.parseNamespace());
+                    else {
+                        const tok = this.peek();
+                        throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba una declaración después de namespace ${nameTok.lexeme};`);
+                    }
+                } catch (e) {
+                    this.errors.push(e);
+                    this.synchronize('top');
+                }
+                if (this.pos === before) this.advance();
+            }
+            return this.at({ kind: 'NamespaceDecl', name: nameTok.lexeme, body, fileScoped: true }, nameTok);
+        }
         this.consume('lbraken', '{', "Se esperaba '{' después del nombre del namespace");
         const body = [];
         while (!this.isAtEnd() && !this.check('rbraken')) {
             const before = this.pos;
             try {
-                if (this.match('keyword', 'include')) body.push(this.parseIncludeDecl());
+                if (this.isTopLevelTypeDeclStart()) body.push(this.parseTopLevelTypeDecl());
+                else if (this.check('lbrack') || this.isTopLevelMemberStart()) body.push(this.parseTopLevelMember());
+                else if (this.match('keyword', 'include')) body.push(this.parseIncludeDecl());
                 else if (this.match('keyword', 'import')) body.push(this.parseImportDecl());
                 else if (this.match('keyword', 'using')) body.push(this.parseUsingDecl());
                 else if (this.match('keyword', 'namespace')) body.push(this.parseNamespace());
-                else if (this.match('keyword', 'abstract')) {
-                    this.consume('keyword', 'class', "Se esperaba 'class' después de 'abstract'");
-                    body.push(this.parseClassDecl(false, true));
-                }
-                else if (this.match('keyword', 'class')) body.push(this.parseClassDecl(false, false));
-                else if (this.match('keyword', 'struct')) body.push(this.parseStructDecl());
-                else if (this.match('keyword', 'enum')) body.push(this.parseEnumDecl());
-                else if (this.match('keyword', 'interface')) body.push(this.parseClassDecl(true, true));
                 else {
                     const tok = this.peek();
                     throw new Error(`[SyntaxError] [${tok.line}:${tok.column}] Se esperaba 'include', 'import', 'using', 'class', 'struct', 'enum', 'interface' o 'namespace' dentro del namespace`);
@@ -383,7 +476,7 @@ export class Parser {
         return this.at({ kind: 'NamespaceDecl', name: nameTok.lexeme, body }, nameTok);
     }
 
-    parseStructDecl() {
+    parseStructDecl(visibility = 'private') {
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del struct');
         let typeParams: { name: string; bound: string | null }[] = [];
         if (this.check('operator', '<')) typeParams = this.parseTypeParams();
@@ -412,12 +505,12 @@ export class Parser {
         }
         this.consume('rbraken', '}', "Se esperaba '}' al cerrar el struct");
         return this.at({
-            kind: 'ClassDecl', name: nameTok.lexeme, base: null, members,
+            kind: 'ClassDecl', name: nameTok.lexeme, base: null, members, visibility,
             isInterface: false, isAbstract: false, isStruct: true, typeParams,
         }, nameTok);
     }
 
-    parseEnumDecl() {
+    parseEnumDecl(visibility = 'private') {
         const nameTok = this.consume('identifier', undefined, 'Se esperaba el nombre del enum');
         this.consume('lbraken', '{', "Se esperaba '{' para el cuerpo del enum");
         const members = [];
@@ -431,16 +524,19 @@ export class Parser {
             members.push(this.at({ name: mName.lexeme, valueExpr }, mName));
         }
         this.consume('rbraken', '}', "Se esperaba '}' al cerrar el enum");
-        return this.at({ kind: 'EnumDecl', name: nameTok.lexeme, members }, nameTok);
+        return this.at({ kind: 'EnumDecl', name: nameTok.lexeme, members, visibility }, nameTok);
     }
 
-    parseClassDecl(isInterface: boolean, isAbstract: boolean) {
+    parseClassDecl(isInterface: boolean, isAbstract: boolean, visibility = 'private', isFinalPrefix = false) {
         const nameTok = this.consume('identifier', undefined,
             isInterface ? 'Se esperaba el nombre de la interface' : 'Se esperaba el nombre de la clase');
         let typeParams: { name: string; bound: string | null }[] = [];
         if (this.check('operator', '<')) typeParams = this.parseTypeParams();
-        let isFinal = false;
+        let isFinal = isFinalPrefix;
         if (this.match('keyword', 'final') || this.match('keyword', 'sealed')) isFinal = true;
+        if (isFinal && (isInterface || isAbstract)) {
+            throw new Error(`[SyntaxError] [${nameTok.line}:${nameTok.column}] Una clase final no puede ser abstracta ni una interface.`);
+        }
         let base = null;
         if (this.match('operator', ':')) {
             let baseVisibility = 'public';
@@ -463,7 +559,7 @@ export class Parser {
         while (!this.isAtEnd() && !this.check('rbraken', '}')) {
             const before = this.pos;
             try {
-                if (this.match('keyword', 'public') || this.match('keyword', 'private') || this.match('keyword', 'protected')) {
+                if (this.match('keyword', 'public') || this.match('keyword', 'private') || this.match('keyword', 'protected') || this.match('keyword', 'internal')) {
                     currentVisibility = this.previous().lexeme;
                     if (this.check('operator', ':')) this.advance();
                 } else {
@@ -477,28 +573,31 @@ export class Parser {
         }
         this.consume('rbraken', '}', `Se esperaba '}' al cerrar ${isInterface ? 'la interface' : 'la clase'}`);
         return this.at({
-            kind: 'ClassDecl', name: nameTok.lexeme, base, members,
+            kind: 'ClassDecl', name: nameTok.lexeme, base, members, visibility,
             isInterface, isAbstract: isAbstract || isInterface, isFinal, typeParams,
         }, nameTok);
     }
 
     parseClassMember(className: string, visibility: string, isInterface: boolean) {
-        let isStatic = false, isVirtual = false, isOverride = false, isConst = false;
+        const attributes = this.parseAttributes();
+        let isStatic = false, isVirtual = false, isOverride = false, isConst = false, isExtern = false;
 
         while (this.check('keyword', 'static') || this.check('keyword', 'const') ||
                this.check('keyword', 'public') || this.check('keyword', 'private') ||
-               this.check('keyword', 'protected') || this.check('keyword', 'virtual') ||
-               this.check('keyword', 'override')) {
+               this.check('keyword', 'protected') || this.check('keyword', 'internal') || this.check('keyword', 'virtual') ||
+               this.check('keyword', 'override') || this.check('keyword', 'extern')) {
             const mod = this.advance().lexeme;
             if (mod === 'static') isStatic = true;
             else if (mod === 'const') isConst = true;
             else if (mod === 'virtual') isVirtual = true;
             else if (mod === 'override') isOverride = true;
+            else if (mod === 'extern') isExtern = true;
             else visibility = mod;
             if (this.check('operator', ':')) this.advance();
         }
 
         if (this.check('operator', '~')) {
+            if (attributes.length > 0 || isExtern) throw new Error(`[SyntaxError] [${this.peek().line}:${this.peek().column}] extern/atributos no aplican a destructores.`);
             if (isInterface) throw new Error(`[SyntaxError] [${this.peek().line}:${this.peek().column}] Una interface no puede tener destructor.`);
             const tilde = this.advance();
             if (isStatic) throw new Error(`[SyntaxError] [${tilde.line}:${tilde.column}] El destructor no puede ser 'static'.`);
@@ -517,6 +616,7 @@ export class Parser {
 
         if (this.check('identifier') && this.peek().lexeme === className &&
             this.tokens[this.pos + 1] && this.tokens[this.pos + 1].kind === 'lparen') {
+            if (attributes.length > 0 || isExtern) throw new Error(`[SyntaxError] [${this.peek().line}:${this.peek().column}] extern/atributos no aplican a constructores.`);
             if (isInterface) throw new Error(`[SyntaxError] [${this.peek().line}:${this.peek().column}] Una interface no puede tener constructor.`);
             const nameTok = this.advance();
             if (isStatic) throw new Error(`[SyntaxError] [${nameTok.line}:${nameTok.column}] El constructor no puede ser 'static'.`);
@@ -555,7 +655,11 @@ export class Parser {
         }
 
         if (this.check('lparen', '(')) {
-            return this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok);
+            return this.parseMethodDecl(visibility, isStatic, isVirtual, isOverride, declaredType, nameTok, isExtern, attributes);
+        }
+
+        if (isExtern || attributes.length > 0) {
+            throw new Error(`[SyntaxError] [${nameTok.line}:${nameTok.column}] extern y los atributos WASM solo pueden aplicarse a métodos.`);
         }
 
         if (isInterface) {
@@ -565,7 +669,7 @@ export class Parser {
         return this.parseClassFieldDecl(visibility, isStatic, isConst, declaredType, nameTok);
     }
 
-    parseMethodDecl(visibility: any, isStatic: boolean, isVirtual: boolean, isOverride: boolean, returnType: string, nameTok: any) {
+    parseMethodDecl(visibility: any, isStatic: boolean, isVirtual: boolean, isOverride: boolean, returnType: string, nameTok: any, isExtern = false, attributes: any[] = []) {
         this.consume('lparen', '(', "Se esperaba '('");
         const params = [];
         if (!this.check('rparen')) {
@@ -586,15 +690,19 @@ export class Parser {
         if (this.match('semicolon')) {
             return this.at({
                 kind: 'MethodDecl', visibility, isStatic, isVirtual, isOverride,
-                returnType, name: nameTok.lexeme, params, body: null
+                returnType, name: nameTok.lexeme, params, body: null, isExtern, attributes,
             }, nameTok);
+        }
+
+        if (isExtern) {
+            throw new Error(`[SyntaxError] [${nameTok.line}:${nameTok.column}] Un método extern debe terminar con ';' y no puede tener cuerpo.`);
         }
 
         this.consume('lbraken', '{', "Se esperaba '{' para el cuerpo del método o ';' para método abstracto");
         const body = this.parseBeginEnd();
         return this.at({
             kind: 'MethodDecl', visibility, isStatic, isVirtual, isOverride,
-            returnType, name: nameTok.lexeme, params, body
+            returnType, name: nameTok.lexeme, params, body, isExtern, attributes,
         }, nameTok);
     }
 
@@ -629,6 +737,14 @@ export class Parser {
             const target = this.parsePostfix();
             this.consume('semicolon', undefined, "Se esperaba ';' después de delete");
             return this.at({ kind: 'Delete', target }, start);
+        }
+        if (this.match('keyword', 'owned')) {
+            const varType = this.parseTypeName();
+            const ident = this.consume('identifier', undefined, 'Se esperaba un identificador después del tipo owned');
+            this.consume('operator', '=', "Una variable 'owned' debe inicializarse con 'new' o con otra variable 'owned'");
+            const value = this.parseExpression();
+            this.consume('semicolon', undefined, "Se esperaba ';' después de la declaración owned");
+            return this.at({ kind: 'VarDecl', type: varType, name: ident.lexeme, value, isOwned: true }, ident);
         }
         if (this.match('keyword', 'return')) return this.parseReturn(start);
         if (this.match('lbraken', '{')) return this.parseBeginEnd(start);
@@ -846,7 +962,13 @@ export class Parser {
         this.consume('lparen', '(', "Se esperaba '(' después de 'for'");
         let init = null;
         if (!this.check('semicolon', ';')) {
-            if (this.isTypeName()) {
+            if (this.match('keyword', 'owned')) {
+                const varType = this.parseTypeName();
+                const ident = this.consume('identifier', undefined, 'Se esperaba un identificador después del tipo owned');
+                this.consume('operator', '=', "Una variable 'owned' debe inicializarse con 'new' o con otra variable 'owned'");
+                const value = this.parseExpression();
+                init = this.at({ kind: 'VarDecl', type: varType, name: ident.lexeme, value, isOwned: true }, ident);
+            } else if (this.isTypeName()) {
                 const varType = this.parseTypeName();
                 const fixedSizes = this._lastTypeSizes;
                 const ident = this.consume('identifier', undefined, 'Se esperaba un identificador');

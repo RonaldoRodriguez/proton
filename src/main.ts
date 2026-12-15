@@ -1,6 +1,6 @@
 // main.ts
 import * as path from 'node:path';
-import { readFile, writeFile, stat } from 'node:fs/promises';
+import { readFile, writeFile, stat, realpath } from 'node:fs/promises';
 import { Lexer } from './lexer';
 import { Parser } from './parser';
 import { SemanticAnalyzer } from './semantic';
@@ -83,62 +83,174 @@ async function fileExists(targetPath: string): Promise<boolean> {
 }
 
 try {
-    const seen = new Set<string>();
+    interface LoadedModule {
+        nodes: any[];
+        entryNode: any;
+        namespaceName: string;
+        hasExplicitNamespace: boolean;
+    }
 
-    async function parseWithIncludes(absPath: string): Promise<any[]> {
-        const abs = path.resolve(absPath);
-        if (seen.has(abs)) return [];
-        seen.add(abs);
+    const rootPath = path.resolve(filePath);
+    const rootDirectory = path.dirname(rootPath);
+    const loadedModules = new Map<string, LoadedModule>();
+    const activeModules: string[] = [];
+    const autoNamespaces = new Map<string, string>();
 
-        const src = await readFile(abs, 'utf-8');
-        const tokens = Lexer(src);
-        const parser = new Parser(tokens, abs);
-        const ast = parser.parseProgram();
+    function moduleNamespaceName(absPath: string): string {
+        const relativePath = path.relative(rootDirectory, absPath).split(path.sep).join('/');
+        const stem = path.basename(absPath, path.extname(absPath));
+        let safeStem = stem.replace(/[^A-Za-z0-9_]/g, '_').replace(/_+/g, '_');
+        if (!/^[A-Za-z_]/.test(safeStem)) safeStem = `_${safeStem}`;
 
-        if (parser.errors.length > 0) {
-            console.error(`--- Errores de Sintaxis en ${absPath} ---`);
-            for (const e of parser.errors) console.error(e.message);
-            process.exit(1);
+        let hash = 2166136261;
+        for (let i = 0; i < relativePath.length; i++) {
+            hash ^= relativePath.charCodeAt(i);
+            hash = Math.imul(hash, 16777619);
         }
+        const namespaceName = `${safeStem}_${(hash >>> 0).toString(16).padStart(8, '0')}`;
+        const collision = autoNamespaces.get(namespaceName);
+        if (collision && collision !== absPath) {
+            throw new Error(`Colisión al generar el namespace del módulo '${absPath}' y '${collision}'.`);
+        }
+        autoNamespaces.set(namespaceName, absPath);
+        return namespaceName;
+    }
 
-        const result: any[] = [];
-        for (const node of ast.body) {
-            if (node.kind === 'IncludeDecl' || node.kind === 'ImportDecl') {
-                let inc = node.path;
-                if (!inc.endsWith('.cyn')) inc += '.cyn';
-                const incAbs = path.resolve(path.dirname(abs), inc);
+    function makeUsing(name: string, parts: string[], isWildcard: boolean, source: any): any {
+        return {
+            kind: 'UsingDecl', name, parts, isWildcard,
+            line: source.line, column: source.column,
+            _sourceFile: source._sourceFile,
+        };
+    }
 
-                if (!await fileExists(incAbs)) {
-                    console.error(`Error: '${node.path}' desde ${absPath} no existe (buscado en ${incAbs})`);
-                    process.exit(1);
+    async function loadModule(absPath: string): Promise<LoadedModule> {
+        const canonicalPath = await realpath(path.resolve(absPath));
+        const key = process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
+        const activeIndex = activeModules.findIndex(active =>
+            (process.platform === 'win32' ? active.toLowerCase() : active) === key);
+        if (activeIndex !== -1) {
+            const cycle = [...activeModules.slice(activeIndex), canonicalPath]
+                .map(modulePath => path.relative(rootDirectory, modulePath) || path.basename(modulePath));
+            throw new Error(`Inclusión circular detectada: ${cycle.join(' -> ')}`);
+        }
+        const loaded = loadedModules.get(key);
+        if (loaded) return { ...loaded, nodes: [] };
+
+        activeModules.push(canonicalPath);
+        try {
+            const src = await readFile(canonicalPath, 'utf-8');
+            const parser = new Parser(Lexer(src), canonicalPath);
+            const parsed = parser.parseProgram();
+            if (parser.errors.length > 0) {
+                const syntaxErrors = parser.errors.map(error => error.message).join('\n');
+                throw new Error(`--- Errores de Sintaxis en ${canonicalPath} ---\n${syntaxErrors}`);
+            }
+
+            const fileScopedNamespaces: any[] = [];
+            const findFileScopedNamespaces = (nodes: any[]) => {
+                for (const node of nodes) {
+                    if (node.kind !== 'NamespaceDecl') continue;
+                    if (node.fileScoped) fileScopedNamespaces.push(node);
+                    findFileScopedNamespaces(node.body);
                 }
-                const includedBody = await parseWithIncludes(incAbs);
-                result.push(...includedBody);
+            };
+            findFileScopedNamespaces(parsed.body);
+            if (fileScopedNamespaces.length > 1 ||
+                (fileScopedNamespaces.length === 1 && parsed.body[0] !== fileScopedNamespaces[0])) {
+                throw new Error(`El namespace file-scoped debe ser único y la primera declaración de '${canonicalPath}'.`);
+            }
 
-                if (node.kind === 'ImportDecl') {
-                    for (const imp of node.imports) {
-                        result.push({
-                            kind: 'UsingDecl',
-                            name: imp.parts.join('::'),
-                            parts: imp.parts,
-                            isWildcard: imp.parts.length === 1,
-                        });
+            const explicitNamespace = fileScopedNamespaces[0] || null;
+            const namespaceName = explicitNamespace?.name || moduleNamespaceName(canonicalPath);
+            const moduleBody = explicitNamespace ? explicitNamespace.body : parsed.body;
+            const dependencies: any[] = [];
+            const injectedUsings: any[] = [];
+
+            const expandIncludes = async (nodes: any[]): Promise<any[]> => {
+                const expanded: any[] = [];
+                for (const node of nodes) {
+                    if (node.kind === 'IncludeDecl' || node.kind === 'ImportDecl') {
+                        let includePath = node.path;
+                        if (!includePath.endsWith('.cyn')) includePath += '.cyn';
+                        const includeAbsPath = path.resolve(path.dirname(canonicalPath), includePath);
+                        if (!await fileExists(includeAbsPath)) {
+                            throw new Error(`El archivo '${node.path}' incluido desde '${canonicalPath}' no existe (buscado en '${includeAbsPath}').`);
+                        }
+                        const child = await loadModule(includeAbsPath);
+                        dependencies.push(...child.nodes);
+
+                        if (node.kind === 'IncludeDecl' && !child.hasExplicitNamespace) {
+                            injectedUsings.push(makeUsing(child.namespaceName, [child.namespaceName], true, node));
+                        } else if (node.kind === 'ImportDecl') {
+                            for (const imported of node.imports) {
+                                const target = [child.namespaceName, ...imported.parts].join('::');
+                                injectedUsings.push(makeUsing(target, target.split('::'), false, node));
+                            }
+                        }
+                    } else {
+                        if (node.kind === 'NamespaceDecl') node.body = await expandIncludes(node.body);
+                        expanded.push(node);
                     }
                 }
+                return expanded;
+            };
+
+            const expandedBody = await expandIncludes(moduleBody);
+            let moduleNodes: any[];
+            let moduleNode: any;
+            if (explicitNamespace) {
+                explicitNamespace.body = expandedBody;
+                explicitNamespace.body.unshift(...injectedUsings);
+                moduleNode = explicitNamespace;
+                moduleNodes = [moduleNode];
             } else {
-                result.push(node);
+                const fileDeclarations = expandedBody.filter((node: any) => node.kind !== 'NamespaceDecl');
+                const scopedNamespaces = expandedBody.filter((node: any) => node.kind === 'NamespaceDecl');
+                moduleNode = {
+                    kind: 'NamespaceDecl',
+                    name: namespaceName,
+                    body: [...injectedUsings, ...fileDeclarations],
+                    _sourceFile: canonicalPath,
+                    _generatedModule: true,
+                };
+                moduleNodes = [moduleNode, ...scopedNamespaces];
             }
+
+            const result: LoadedModule = {
+                nodes: [...dependencies, ...moduleNodes],
+                entryNode: moduleNode,
+                namespaceName,
+                hasExplicitNamespace: !!explicitNamespace,
+            };
+            loadedModules.set(key, result);
+            return result;
+        } finally {
+            activeModules.pop();
         }
-        return result;
     }
 
-    let preludeBody: any[] = [];
+    let preludeNodes: any[] = [];
     if (await fileExists('stdlib.cyn')) {
-        preludeBody = await parseWithIncludes(path.resolve('stdlib.cyn'));
+        const prelude = await loadModule(path.resolve('stdlib.cyn'));
+        preludeNodes = prelude.nodes;
     }
 
-    const mainBody = await parseWithIncludes(filePath);
-    const ast = { kind: 'Program', body: [...preludeBody, ...mainBody] };
+    const mainModule = await loadModule(rootPath);
+    const rootCanonicalPath = await realpath(rootPath);
+    const rootKey = process.platform === 'win32' ? rootCanonicalPath.toLowerCase() : rootCanonicalPath;
+    const rootRecord = loadedModules.get(rootKey);
+    const rootModuleNode = rootRecord?.entryNode;
+    if (!rootModuleNode) throw new Error(`No se pudo recuperar el módulo principal '${rootPath}'.`);
+    rootModuleNode._entryModule = true;
+
+    if (preludeNodes.length > 0) {
+        const preludeModule = [...loadedModules.values()].find(module => module.nodes === preludeNodes);
+        if (preludeModule) {
+            rootModuleNode.body.unshift(makeUsing(preludeModule.namespaceName, [preludeModule.namespaceName], true, rootModuleNode));
+        }
+    }
+    const ast = { kind: 'Program', body: [...preludeNodes, ...mainModule.nodes] };
 
     const semantic = new SemanticAnalyzer(ast);
     semantic.analyze();

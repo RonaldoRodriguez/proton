@@ -1,16 +1,14 @@
 // wasm-codegen.ts
 import { ModuleBuilder, FunctionIRBuilder, StringPool } from './compiler.ts';
+import { injectAllocator, injectLocalArena, type AllocatorRefs } from './wasm-runtime/memory.ts';
 import {
-    injectAllocator, injectStringRuntime, injectWasiRuntime,
-    injectIntToString, injectFloatToString, injectI64ToString,
-    injectU64ToString,
-    injectHeapStringConv, injectLocalArena,
-    injectReadLine, injectParseInt,
-    injectFileIO,
-    makeFsWriteBytes,
-    injectArgs,      
-    type AllocatorRefs,
-} from './wasm-runtime';
+    injectStringRuntime, injectIntToString, injectFloatToString,
+    injectI64ToString, injectU64ToString, injectHeapStringConv,
+} from './wasm-runtime/strings.ts';
+import {
+    injectWasiRuntime, injectReadLine, injectParseInt, injectFileIO,
+    makeFsWriteBytes, injectArgs,
+} from './wasm-runtime/wasi.ts';
 // for (const f of node.value.fields) {
 type RetWasm = 'i32' | 'i64' | 'f32' | 'f64' | 'void';
 type WasmPrim = 'i32' | 'i64' | 'f32' | 'f64';
@@ -20,11 +18,18 @@ interface MethodInfo {
     isStatic: boolean;
     isVirtual: boolean;
     hasBody: boolean;
+    isImport: boolean;
     paramCount: number;
     retType: RetWasm;
     retTypeName: string;
     paramTypes: string[];
     virtualSlot?: number;
+}
+
+interface TopLevelFunctionInfo extends MethodInfo {
+    fullName: string;
+    node: any;
+    closureName: string;
 }
 
 interface CtorInfo {
@@ -54,7 +59,8 @@ interface ClassInfo {
 interface EnumMember { address: number; ordinal: number; }
 interface EnumInfo { name: string; members: Map<string, EnumMember>; base: number; totalSize: number; }
 interface ImportedFunc { wasmModule: string; wasmName: string; alias: string; paramTypes: string[]; returnType: string; }
-interface StackAlloc { localIndex: number; type: string; }
+interface StackAlloc { localIndex: number; type: string; isOwned?: boolean; }
+interface LoopAllocFrame { allocations: StackAlloc[]; arenaSaveIndex: number; }
 interface CaptureInfo { type: string; offset: number; size: number; align: number; }
 
 // 
@@ -63,6 +69,9 @@ export class WasmCodeGen {
     classInfo = new Map<string, ClassInfo>();
     enumInfo = new Map<string, EnumInfo>();
     importedFunctions = new Map<string, ImportedFunc>();
+    topLevelFunctions = new WeakMap<object, TopLevelFunctionInfo>();
+    allTopLevelFunctions: TopLevelFunctionInfo[] = [];
+    private entryPoint: TopLevelFunctionInfo | MethodInfo | null = null;
 
     usingAliases = new Map<string, string>();
     usingWildcards: string[] = [];
@@ -101,6 +110,8 @@ export class WasmCodeGen {
     tmpCounter = 0;
     breakStack: string[][] = [];
     continueStack: string[][] = [];
+    breakAllocStack: (LoopAllocFrame | null)[] = [];
+    breakOwnedStack: StackAlloc[][] = [];
 
     larenaSavedIndex: number | null = null;
     stackAllocs: StackAlloc[] = [];
@@ -316,11 +327,11 @@ export class WasmCodeGen {
         return { enumName, member };
     }
 
-    private resolveStaticMember(node: any, resolvedSig?: string | null): { ci: ClassInfo; kind: 'field' | 'method'; fieldInfo?: { globalName: string; type: string }; methodInfo?: MethodInfo } | null {
+    private resolveStaticMember(node: any, resolvedSig?: string | null, resolvedClass?: string | null): { ci: ClassInfo; kind: 'field' | 'method'; fieldInfo?: { globalName: string; type: string }; methodInfo?: MethodInfo } | null {
         if (!node || node.kind !== 'MemberAccess') return null;
 
         if (node.object.kind === 'Identifier' && !this.locals.has(node.object.name)) {
-            const clsName = this.resolveClassNameForStatic(node.object.name);
+            const clsName = resolvedClass || this.resolveClassNameForStatic(node.object.name);
             if (clsName) {
                 const ci = this.classInfo.get(clsName)!;
                 if (ci.statics.has(node.property)) {
@@ -537,7 +548,14 @@ export class WasmCodeGen {
     }
 
     private registerImport(modArg: string, nameArg: string, alias: string, params: string[], returns: string[]): void {
-        if (this.importedFunctions.has(alias)) return;
+        if (this.importedFunctions.has(alias)) {
+            const existing = this.importedFunctions.get(alias)!;
+            const sameSignature = existing.wasmModule === modArg && existing.wasmName === nameArg &&
+                existing.paramTypes.length === params.length && existing.paramTypes.every((type, i) => type === params[i]) &&
+                existing.returnType === (returns[0] || 'void');
+            if (!sameSignature) throw new Error(`WASM: el alias de import '${alias}' tiene declaraciones incompatibles`);
+            return;
+        }
         const wasmParams = params.map(p => this.toWasmType(p));
         const wasmRet = returns.length > 0 ? this.toWasmType(returns[0]) : null;
         this.mod.addFunctionImportAlias(modArg, nameArg, alias, wasmParams as any, wasmRet);
@@ -551,6 +569,14 @@ export class WasmCodeGen {
         for (const node of nodes) {
             if (node.kind === 'NamespaceDecl') {
                 this.preScanImports(node.body);
+            } else if (node.kind === 'MethodDecl' && node._topLevelFunction && node.isExtern && node.wasmImport) {
+                const params = node.params.map((p: any) => this.resolveTypeName(p.type || 'any'));
+                const ret = this.resolveTypeName(node.returnType || 'void');
+                const info = this.topLevelFunctions.get(node);
+                if (!info) throw new Error(`WASM: función top-level extern '${node.name}' sin metadata`);
+                this.registerImport(node.wasmImport.module, node.wasmImport.name, info.wasmName, params, ret === 'void' ? [] : [ret]);
+            } else if (node.kind === 'MethodDecl' && node._topLevelFunction && node.body) {
+                this.preScanStmtImports(node.body);
             } else if (node.kind === 'ClassDecl') {
                 for (const m of node.members) {
                     if ((m.kind === 'MethodDecl' || m.kind === 'ConstructorDecl' || m.kind === 'DestructorDecl') && m.body) {
@@ -663,6 +689,37 @@ export class WasmCodeGen {
     compile(ast: any, specializations: any[] = []): Uint8Array {
         const allBodies = [...ast.body, ...specializations];
 
+        const registerTopLevelFunctions = (nodes: any[], currentNs: string = '') => {
+            for (const node of nodes) {
+                if (node.kind === 'NamespaceDecl') {
+                    registerTopLevelFunctions(node.body, currentNs ? `${currentNs}::${node.name}` : node.name);
+                } else if (node.kind === 'MethodDecl' && node._topLevelFunction) {
+                    const fullName = currentNs ? `${currentNs}::${node.name}` : node.name;
+                    const paramTypes = node.params.map((p: any) => this.resolveTypeName(p.type || 'any'));
+                    const returnTypeName = this.resolveTypeName(node.returnType || 'void');
+                    const wasmName = `__top_${fullName}$${JSON.stringify(paramTypes)}`;
+                    const closureName = `${wasmName}$closure`;
+                    const info: TopLevelFunctionInfo = {
+                        fullName,
+                        node,
+                        closureName,
+                        wasmName,
+                        isStatic: true,
+                        isVirtual: false,
+                        hasBody: !!node.body,
+                        isImport: !!node.isExtern,
+                        paramCount: paramTypes.length,
+                        retType: returnTypeName === 'void' ? 'void' : this.wasmType(returnTypeName),
+                        retTypeName: returnTypeName,
+                        paramTypes,
+                    };
+                    if (this.topLevelFunctions.has(node)) throw new Error(`WASM: función top-level duplicada '${fullName}'`);
+                    this.topLevelFunctions.set(node, info);
+                    this.allTopLevelFunctions.push(info);
+                }
+            }
+        };
+
         const collectTop = (nodes: any[], currentNs: string = '') => {
             for (const node of nodes) {
                 if (node.kind === 'NamespaceDecl') {
@@ -684,12 +741,16 @@ export class WasmCodeGen {
                     compileTop(node.body, currentNs ? `${currentNs}::${node.name}` : node.name);
                 } else if (node.kind === 'ClassDecl') {
                     this.compileClass(node, currentNs ? `${currentNs}::${node.name}` : node.name);
+                } else if (node.kind === 'MethodDecl' && node._topLevelFunction) {
+                    this.compileTopLevelFunction(node);
                 }
             }
         };
 
-        this.preScanImports(allBodies);
         collectTop(allBodies);
+        registerTopLevelFunctions(allBodies);
+        this.entryPoint = this.allTopLevelFunctions.find(info => info.node._entryPoint) || null;
+        this.preScanImports(allBodies);
 
         for (const name of [...this.classInfo.keys()]) {
             this.computeClassLayout(name);
@@ -708,6 +769,57 @@ export class WasmCodeGen {
         return this.mod.build();
     }
 
+    private compileTopLevelFunction(node: any): void {
+        const info = this.topLevelFunctions.get(node);
+        if (!info) throw new Error(`WASM: función top-level '${node.name}' no registrada`);
+        const retType = info.retType;
+        if (!info.isImport && info.retTypeName !== 'void' && !this.guaranteesReturn(node.body)) {
+            throw new Error(`Error Semántico: '${node.name}' declara '${info.retTypeName}' pero no retorna en todas las rutas.`);
+        }
+
+        const paramTypes = info.paramTypes;
+        const paramNames = node.params.map((p: any) => p.name);
+        if (!info.isImport) {
+            this.mod.addFunction(info.wasmName, paramTypes.map(t => this.wasmType(t)), retType === 'void' ? null : retType, (b) => {
+                this.setupFn(b, null, retType, info.retTypeName);
+                let slot = 0;
+                const structParams: { name: string; type: string; wasmParamIdx: number }[] = [];
+                for (const param of node.params) {
+                    const type = this.resolveTypeName(param.type || 'any');
+                    const classInfo = this.classInfo.get(type);
+                    if (classInfo?.isStruct) {
+                        structParams.push({ name: param.name, type, wasmParamIdx: slot });
+                        const copyIdx = b.addLocal(`__scopy_${param.name}`, 'i32');
+                        this.locals.set(param.name, { index: copyIdx, type });
+                        slot++;
+                    } else {
+                        this.locals.set(param.name, { index: slot++, type });
+                    }
+                }
+                if (this.larenaSavedIndex === null) this.larenaSavedIndex = b.addLocal('__larena_saved', 'i32');
+                this.collectLocals(node.body, b);
+                b.globalGet(this.localArenaTop); b.setLocal(this.larenaSavedIndex);
+                for (const param of structParams) {
+                    const structInfo = this.classInfo.get(param.type)!;
+                    const dstIdx = this.locals.get(param.name)!.index;
+                    b.globalGet(this.localArenaTop); b.setLocal(dstIdx);
+                    b.getLocal(dstIdx); b.i32Const(structInfo.sizeof); b.i32Add();
+                    b.globalSet(this.localArenaTop);
+                    b.getLocal(dstIdx); b.getLocal(param.wasmParamIdx); b.i32Const(structInfo.sizeof);
+                    b.memoryCopy();
+                }
+                this.compileStmt(node.body);
+                this.emitStackCleanup(b);
+                b.return_();
+            }, paramNames);
+        }
+
+        this.mod.addFunction(info.closureName, ['i32', ...info.paramTypes.map(t => this.wasmType(t))], retType === 'void' ? null : retType, (b) => {
+            for (let i = 0; i < info.paramCount; i++) b.getLocal(i + 1);
+            b.callByName(info.wasmName);
+        }, ['__env', ...paramNames]);
+    }
+
     private preScanForTable(nodes: any[], currentNs: string = '') {
         for (const node of nodes) {
             if (node.kind === 'NamespaceDecl') {
@@ -716,7 +828,7 @@ export class WasmCodeGen {
                 const fullName = currentNs ? `${currentNs}::${node.name}` : node.name;
                 const ci = this.classInfo.get(fullName);
                 if (!ci) continue;
-                for (const [, m] of ci.methods) if (m.hasBody) this.tableFuncNames.add(m.wasmName);
+                for (const [, m] of ci.methods) if (m.hasBody && !m.isImport) this.tableFuncNames.add(m.wasmName);
                 for (const [, ctor] of ci.ctors) this.tableFuncNames.add(ctor.wasmName);
                 if (ci.dtor) this.tableFuncNames.add(ci.dtor);
 
@@ -728,6 +840,10 @@ export class WasmCodeGen {
                         this.collectLambdas(m.value);
                     }
                 }
+            } else if (node.kind === 'MethodDecl' && node._topLevelFunction) {
+                const info = this.topLevelFunctions.get(node);
+                if (info) this.tableFuncNames.add(info.closureName);
+                if (node.body) this.collectLambdas(node.body);
             }
         }
     }
@@ -918,12 +1034,23 @@ export class WasmCodeGen {
                 const minfo: MethodInfo = {
                     wasmName: fname, isStatic,
                     isVirtual, hasBody,
+                    isImport: !!m.isExtern,
                     paramCount: pts.length,
                     retType: this.wasmType(retTypeStr),
                     retTypeName: retTypeStr,
                     paramTypes: pts,
                 };
                 ci.methods.set(sig, minfo);
+
+                if (m.isExtern && m.wasmImport) {
+                    this.registerImport(
+                        m.wasmImport.module,
+                        m.wasmImport.name,
+                        fname,
+                        pts,
+                        retTypeStr === 'void' ? [] : [retTypeStr],
+                    );
+                }
 
                 if (isVirtual) {
                     const vsig = `${m.name}:${pts.length}:${pts.join(',')}`;
@@ -950,10 +1077,45 @@ export class WasmCodeGen {
         this.computedLayouts.add(name);
     }
 
-    private exportPublicStatics(nodes: any[], currentNs: string = '') {
+    private exportPublicStatics(
+        nodes: any[],
+        currentNs: string = '',
+        exportNames = new Set(['memory', '_start', 'main']),
+        explicitExportNames?: Set<string>,
+    ) {
+        if (!explicitExportNames) {
+            explicitExportNames = new Set<string>();
+            const collectExplicitExports = (declarations: any[]) => {
+                for (const declaration of declarations) {
+                    if (declaration.kind === 'NamespaceDecl') collectExplicitExports(declaration.body);
+                    else if (declaration.kind === 'ClassDecl') {
+                        for (const member of declaration.members) {
+                            if (member.kind === 'MethodDecl' && member.wasmExport) explicitExportNames!.add(member.wasmExport);
+                        }
+                    }
+                    else if (declaration.kind === 'MethodDecl' && declaration._topLevelFunction && declaration.wasmExport) {
+                        explicitExportNames!.add(declaration.wasmExport);
+                    }
+                }
+            };
+            collectExplicitExports(nodes);
+        }
+
+        const addExport = (name: string, kind: 'function' | 'global', indexOrName: string, explicit = false) => {
+            if (explicit ? exportNames.has(name) : explicitExportNames.has(name)) {
+                throw new Error(`WASM: nombre de export duplicado '${name}'`);
+            }
+            exportNames.add(name);
+            this.mod.addExport(name, kind, indexOrName);
+        };
         for (const node of nodes) {
             if (node.kind === 'NamespaceDecl') {
-                this.exportPublicStatics(node.body, currentNs ? `${currentNs}::${node.name}` : node.name);
+                this.exportPublicStatics(
+                    node.body,
+                    currentNs ? `${currentNs}::${node.name}` : node.name,
+                    exportNames,
+                    explicitExportNames,
+                );
             } else if (node.kind === 'ClassDecl') {
                 const fullName = currentNs ? `${currentNs}::${node.name}` : node.name;
                 const ci = this.classInfo.get(fullName);
@@ -962,13 +1124,40 @@ export class WasmCodeGen {
                 for (const m of node.members) {
                     if (m.kind === 'FieldDecl' && m.isStatic && m.visibility === 'public') {
                         const sInfo = ci.statics.get(m.name);
-                        if (sInfo) this.mod.addExport(`${safeName}_${m.name}`, 'global', sInfo.globalName);
+                        if (sInfo) addExport(`${safeName}_${m.name}`, 'global', sInfo.globalName);
                     }
                     if (m.kind === 'MethodDecl' && m.isStatic && m.visibility === 'public') {
                         const mInfo = this.findStaticMethod(ci, m.name);
-                        if (mInfo) this.mod.addExport(`${safeName}_${m.name}`, 'function', mInfo.wasmName);
+                        if (mInfo && mInfo.hasBody && !mInfo.isImport) {
+                            addExport(`${safeName}_${m.name}`, 'function', mInfo.wasmName);
+                        }
+                    }
+                    if (m.kind === 'MethodDecl' && m.wasmExport) {
+                        const pts = m.params.map((p: any) => this.resolveTypeName(p.type));
+                        const sig = this.methodSig(m.name, pts);
+                        const mInfo = ci.methods.get(sig);
+                        if (!mInfo || !m.body) continue;
+                        const wrapperName = `__wasm_export_${safeName}_${m.name}_${this.sigToWasmSuffix(pts)}`;
+                        const wasmParams = pts.map(t => this.toWasmType(t));
+                        const wasmRet = mInfo.retType === 'void' ? null : mInfo.retType;
+                        this.mod.addFunction(wrapperName, wasmParams, wasmRet, (b) => {
+                            b.i32Const(0);
+                            for (let i = 0; i < pts.length; i++) b.getLocal(i);
+                            b.callByName(mInfo.wasmName);
+                        });
+                        addExport(m.wasmExport, 'function', wrapperName, true);
                     }
                 }
+            } else if (node.kind === 'MethodDecl' && node._topLevelFunction && node.wasmExport) {
+                const info = this.topLevelFunctions.get(node);
+                if (!info || !node.body) continue;
+                const wrapperName = `__wasm_export_top_${info.wasmName}`;
+                const wasmParams = info.paramTypes.map(t => this.toWasmType(t));
+                this.mod.addFunction(wrapperName, wasmParams, info.retType === 'void' ? null : info.retType, (b) => {
+                    for (let i = 0; i < info.paramCount; i++) b.getLocal(i);
+                    b.callByName(info.wasmName);
+                });
+                addExport(node.wasmExport, 'function', wrapperName, true);
             }
         }
     }
@@ -1187,7 +1376,11 @@ export class WasmCodeGen {
         let mainParamCount = 0;
         let mainParamTypes: string[] = [];
         let mainRetType: RetWasm = 'i32';
-        for (const [, ci] of this.classInfo) {
+        if (this.entryPoint) {
+            mainParamCount = this.entryPoint.paramCount;
+            mainParamTypes = this.entryPoint.paramTypes;
+            mainRetType = this.entryPoint.retType;
+        } else for (const [, ci] of this.classInfo) {
             const m = this.findStaticMethod(ci, 'main');
             if (m) {
                 mainParamCount = m.paramCount;
@@ -1200,8 +1393,7 @@ export class WasmCodeGen {
         this.mod.addFunction('_start', [], null, (b) => {
             for (const c of clinits) b.callByName(c);
 
-            // arg 0: this (null para static)
-            b.i32Const(0);
+            if (!this.entryPoint) b.i32Const(0);
 
             // args 1..N: por tipo. string[] → __get_args(); otros → 0
             for (let i = 0; i < mainParamCount; i++) {
@@ -1227,6 +1419,7 @@ export class WasmCodeGen {
     }
 
     findMain(): string {
+        if (this.entryPoint) return this.entryPoint.wasmName;
         for (const [, ci] of this.classInfo) {
             const m = this.findStaticMethod(ci, 'main');
             if (m) return m.wasmName;
@@ -1239,6 +1432,8 @@ export class WasmCodeGen {
         this.curRetTypeName = retTypeName;
         this.locals = new Map(); this.tmpCounter = 0;
         this.breakStack = []; this.continueStack = [];
+        this.breakAllocStack = [];
+        this.breakOwnedStack = [];
         this.larenaSavedIndex = null; this.stackAllocs = [];
         this.captures = new Map();
         this.envLocalIdx = -1;
@@ -1248,15 +1443,34 @@ export class WasmCodeGen {
         for (let i = this.stackAllocs.length - 1; i >= 0; i--) {
             const sa = this.stackAllocs[i];
             const ci = this.classInfo.get(sa.type);
-            if (ci && ci.dtor) {
-                b.getLocal(sa.localIndex); b.i32Const(0); b.i32Ne();
-                b.if_('void');
+            b.getLocal(sa.localIndex); b.i32Const(0); b.i32Ne();
+            b.if_('void');
+                if (sa.isOwned) {
+                    if (ci?.dtor) { b.getLocal(sa.localIndex); b.callByName(ci.dtor); }
+                    b.getLocal(sa.localIndex); b.callByName(this.allocator.free);
+                    b.i32Const(0); b.setLocal(sa.localIndex);
+                } else if (ci?.dtor) {
                     b.getLocal(sa.localIndex); b.callByName(ci.dtor);
-                b.end();
-            }
+                }
+            b.end();
         }
         if (this.larenaSavedIndex !== null) {
             b.getLocal(this.larenaSavedIndex); b.globalSet(this.localArenaTop);
+        }
+    }
+
+    private emitOwnedCleanup(b: FunctionIRBuilder, allocations: StackAlloc[]): void {
+        for (let i = allocations.length - 1; i >= 0; i--) {
+            const allocation = allocations[i];
+            const ci = this.classInfo.get(allocation.type);
+            b.getLocal(allocation.localIndex); b.i32Const(0); b.i32Ne();
+            b.if_('void');
+                if (ci?.dtor) {
+                    b.getLocal(allocation.localIndex); b.callByName(ci.dtor);
+                }
+                b.getLocal(allocation.localIndex); b.callByName(this.allocator.free);
+                b.i32Const(0); b.setLocal(allocation.localIndex);
+            b.end();
         }
     }
 
@@ -1319,6 +1533,10 @@ export class WasmCodeGen {
                         const m = this.findStaticMethod(ci, node._resolvedStaticFn.methodName);
                         if (m && m.hasBody) return `fn(${m.paramTypes.join(',')})->${m.retTypeName}`;
                     }
+                }
+                if (node._resolvedTopLevelFunction) {
+                    const info = this.topLevelFunctions.get(node._resolvedTopLevelFunction);
+                    if (info) return `fn(${info.paramTypes.join(',')})->${info.retTypeName}`;
                 }
 
                 if (this.captures.has(node.name)) return this.captures.get(node.name)!.type;
@@ -1470,6 +1688,10 @@ export class WasmCodeGen {
                     const imp = this.importedFunctions.get(node.callee.name)!;
                     return imp.returnType === 'void' ? null : imp.returnType;
                 }
+                if (node._resolvedTopLevelFunction) {
+                    const info = this.topLevelFunctions.get(node._resolvedTopLevelFunction);
+                    if (info) return info.retTypeName === 'void' ? null : info.retTypeName;
+                }
                 if (p && this.builtinReturnTypes[p]) {
                     const t = this.builtinReturnTypes[p];
                     return t === 'void' ? null : t;
@@ -1491,6 +1713,9 @@ export class WasmCodeGen {
     }
 // emitExpr
     resolveCallInfo(node: any): MethodInfo | null {
+        if (node._resolvedTopLevelFunction) {
+            return this.topLevelFunctions.get(node._resolvedTopLevelFunction) || null;
+        }
         if (node._resolvedMethodSig && node._resolvedMethodClass) {
             const ci = this.classInfo.get(node._resolvedMethodClass);
             if (ci) {
@@ -1643,32 +1868,104 @@ export class WasmCodeGen {
                 this.collectLocals(node.elseStmt, b); return;
             case 'While': this.collectLocals(node.body, b); return;
             case 'For':
-                if (node.init?.kind === 'VarDecl' && !this.locals.has(node.init.name)) {
-                    const resolvedT = this.resolveTypeName(node.init.type);
-                    const idx = b.addLocal(node.init.name, this.wasmType(resolvedT));
-                    this.locals.set(node.init.name, { index: idx, type: resolvedT });
-                }
+                this.collectLocals(node.init, b);
                 this.collectLocals(node.body, b); return;
             case 'Switch':
                 for (const c of node.cases) for (const s of c.statements) this.collectLocals(s, b);
                 return;
             case 'VarDecl': {
                 if (!this.locals.has(node.name)) {
-                    const resolvedT = this.resolveTypeName(node.type);
+                    const resolvedT = this.resolveTypeName(node._resolvedOwnedType || node.type);
                     const idx = b.addLocal(node.name, this.wasmType(resolvedT));
                     this.locals.set(node.name, { index: idx, type: resolvedT });
                 }
                 // Solo trackea stackAllocs (dtor cleanup). larenaSavedIndex ya
                 // está inicializado por el caller (siempre).
-                if (!node.value && this.classInfo.has(this.resolveTypeName(node.type))) {
+                const classInfo = this.classInfo.get(this.resolveTypeName(node._resolvedOwnedType || node.type));
+                if (classInfo && (node.isOwned || classInfo.isStruct || !node.value)) {
                     this.stackAllocs.push({
                         localIndex: this.locals.get(node.name)!.index,
-                        type: this.resolveTypeName(node.type),
+                        type: classInfo.name,
+                        isOwned: !!node.isOwned,
                     });
                 }
                 return;
             }
         }
+    }
+
+    private collectLoopAllocations(node: any): StackAlloc[] {
+        const allocations: StackAlloc[] = [];
+        const visit = (current: any) => {
+            if (!current) return;
+            switch (current.kind) {
+                case 'BeginEnd':
+                    for (const statement of current.statements) visit(statement);
+                    return;
+                case 'If':
+                    for (const branch of current.branches) visit(branch.thenStmt);
+                    visit(current.elseStmt);
+                    return;
+                case 'Switch':
+                    for (const branch of current.cases) {
+                        for (const statement of branch.statements) visit(statement);
+                    }
+                    return;
+                case 'While':
+                case 'For':
+                    return;
+                case 'VarDecl': {
+                    const type = this.resolveTypeName(current._resolvedOwnedType || current.type);
+                    const classInfo = this.classInfo.get(type);
+                    const local = this.locals.get(current.name);
+                    if (classInfo && local && current.isOwned) {
+                        allocations.push({ localIndex: local.index, type, isOwned: true });
+                    } else if (classInfo && local && (classInfo.isStruct || !current.value)) {
+                        allocations.push({ localIndex: local.index, type });
+                    }
+                    return;
+                }
+            }
+        };
+        visit(node);
+        return allocations;
+    }
+
+    private collectBlockOwnedAllocations(node: any): StackAlloc[] {
+        const allocations: StackAlloc[] = [];
+        for (const statement of node?.statements || []) {
+            if (statement.kind !== 'VarDecl' || !statement.isOwned) continue;
+            const type = this.resolveTypeName(statement._resolvedOwnedType || statement.type);
+            const local = this.locals.get(statement.name);
+            if (local) allocations.push({ localIndex: local.index, type, isOwned: true });
+        }
+        return allocations;
+    }
+
+    private collectStatementOwnedAllocations(node: any): StackAlloc[] {
+        if (node?.kind !== 'VarDecl' || !node.isOwned) return [];
+        const type = this.resolveTypeName(node._resolvedOwnedType || node.type);
+        const local = this.locals.get(node.name);
+        return local ? [{ localIndex: local.index, type, isOwned: true }] : [];
+    }
+
+    private emitLoopAllocationCleanup(b: FunctionIRBuilder, frame: LoopAllocFrame): void {
+        for (let i = frame.allocations.length - 1; i >= 0; i--) {
+            const allocation = frame.allocations[i];
+            const classInfo = this.classInfo.get(allocation.type);
+            if (allocation.isOwned) {
+                this.emitOwnedCleanup(b, [allocation]);
+                continue;
+            }
+            if (classInfo?.dtor) {
+                b.getLocal(allocation.localIndex); b.i32Const(0); b.i32Ne();
+                b.if_('void');
+                    b.getLocal(allocation.localIndex); b.callByName(classInfo.dtor);
+                b.end();
+            }
+            b.i32Const(0); b.setLocal(allocation.localIndex);
+        }
+        b.getLocal(frame.arenaSaveIndex); b.globalSet(this.localArenaTop);
     }
 
     pathOf(node: any): string | null {
@@ -2166,12 +2463,26 @@ export class WasmCodeGen {
     switch (node.kind) {
         case 'BeginEnd':
             for (const s of node.statements) this.compileStmt(s);
+            this.emitOwnedCleanup(b, this.collectBlockOwnedAllocations(node));
             return;
 
         case 'VarDecl': {
-            const resolvedT = this.resolveTypeName(node.type);
+            const resolvedT = this.resolveTypeName(node._resolvedOwnedType || node.type);
             const ci = this.classInfo.get(resolvedT);
             const local = this.locals.get(node.name)!;
+
+            if (node.isOwned) {
+                if (node.value.kind === 'Identifier' && node.value._ownedMoveSource) {
+                    this.emitExpr(b, node.value);
+                    const source = this.locals.get(node.value._ownedMoveSource);
+                    if (!source) throw new Error(`WASM: variable owned '${node.value._ownedMoveSource}' no encontrada`);
+                    b.i32Const(0); b.setLocal(source.index);
+                } else {
+                    this.emitExpr(b, node.value);
+                }
+                b.setLocal(local.index);
+                return;
+            }
 
             if (!node.value && ci) {
                 const tmp = this.emitArenaBump(b, ci.sizeof);
@@ -2245,21 +2556,39 @@ export class WasmCodeGen {
                 const nextLabel = `if_next_${this.tmpCounter++}`;
                 b.block('void', nextLabel);
                 this.emitExpr(b, br.condition); b.i32Eqz(); b.brIfTo(nextLabel);
-                this.compileStmt(br.thenStmt); b.brTo(endLabel); b.end();
+                this.compileStmt(br.thenStmt);
+                this.emitOwnedCleanup(b, this.collectStatementOwnedAllocations(br.thenStmt));
+                b.brTo(endLabel); b.end();
             }
-            if (node.elseStmt) this.compileStmt(node.elseStmt);
+            if (node.elseStmt) {
+                this.compileStmt(node.elseStmt);
+                this.emitOwnedCleanup(b, this.collectStatementOwnedAllocations(node.elseStmt));
+            }
             b.end(); return;
         }
 
         case 'While': {
             const topLabel = `while_top_${this.tmpCounter++}`;
             const endLabel = `while_end_${this.tmpCounter++}`;
+            const continueLabel = `while_continue_${this.tmpCounter++}`;
+            const frame: LoopAllocFrame = {
+                allocations: this.collectLoopAllocations(node.body),
+                arenaSaveIndex: b.addLocal(`__loop_arena_${this.tmpCounter++}`, 'i32'),
+            };
             b.block('void', endLabel);
             b.loop('void', topLabel);
             this.emitExpr(b, node.condition); b.i32Eqz(); b.brIfTo(endLabel);
+            b.globalGet(this.localArenaTop); b.setLocal(frame.arenaSaveIndex);
             this.breakStack.push([endLabel]);
-            this.continueStack.push([topLabel]);
+            this.continueStack.push([continueLabel]);
+            this.breakAllocStack.push(frame);
+            this.breakOwnedStack.push([]);
+            b.block('void', continueLabel);
             this.compileStmt(node.body);
+            b.end();
+            this.emitLoopAllocationCleanup(b, frame);
+            this.breakOwnedStack.pop();
+            this.breakAllocStack.pop();
             this.breakStack.pop(); this.continueStack.pop();
             b.brTo(topLabel); b.end(); b.end(); return;
         }
@@ -2268,20 +2597,40 @@ export class WasmCodeGen {
             if (node.init) this.compileStmt(node.init);
             const topLabel = `for_top_${this.tmpCounter++}`;
             const endLabel = `for_end_${this.tmpCounter++}`;
+            const continueLabel = `for_continue_${this.tmpCounter++}`;
+            const initAllocations = this.collectLoopAllocations(node.init).filter(allocation => allocation.isOwned);
+            const frame: LoopAllocFrame = {
+                allocations: this.collectLoopAllocations(node.body),
+                arenaSaveIndex: b.addLocal(`__loop_arena_${this.tmpCounter++}`, 'i32'),
+            };
+            const breakFrame: LoopAllocFrame = {
+                allocations: [...initAllocations, ...frame.allocations],
+                arenaSaveIndex: frame.arenaSaveIndex,
+            };
             b.block('void', endLabel);
             b.loop('void', topLabel);
             if (node.condition) {
                 this.emitExpr(b, node.condition); b.i32Eqz(); b.brIfTo(endLabel);
             }
+            b.globalGet(this.localArenaTop); b.setLocal(frame.arenaSaveIndex);
             this.breakStack.push([endLabel]);
-            this.continueStack.push([topLabel]);
+            this.continueStack.push([continueLabel]);
+            this.breakAllocStack.push(breakFrame);
+            this.breakOwnedStack.push([]);
+            b.block('void', continueLabel);
             this.compileStmt(node.body);
+            b.end();
+            this.emitLoopAllocationCleanup(b, frame);
             if (node.update) {
                 this.emitExpr(b, node.update);
                 if (this.exprProducesValue(node.update)) b.drop();
             }
+            this.breakAllocStack.pop();
+            this.breakOwnedStack.pop();
             this.breakStack.pop(); this.continueStack.pop();
-            b.brTo(topLabel); b.end(); b.end(); return;
+            b.brTo(topLabel); b.end(); b.end();
+            this.emitOwnedCleanup(b, initAllocations);
+            return;
         }
 
         case 'Switch': {
@@ -2297,7 +2646,14 @@ export class WasmCodeGen {
             for (const c of node.cases) {
                 if (c.values === null) {
                     this.breakStack.push([endLabel]);
+                    this.breakAllocStack.push(null);
+                    const owned = this.collectLoopAllocations({ kind: 'BeginEnd', statements: c.statements })
+                        .filter(allocation => allocation.isOwned);
+                    this.breakOwnedStack.push(owned);
                     for (const s of c.statements) this.compileStmt(s);
+                    this.emitOwnedCleanup(b, owned);
+                    this.breakOwnedStack.pop();
+                    this.breakAllocStack.pop();
                     this.breakStack.pop(); b.brTo(endLabel); continue;
                 }
                 const nextLabel = `sw_next_${this.tmpCounter++}`;
@@ -2314,7 +2670,14 @@ export class WasmCodeGen {
                 }
                 b.brTo(nextLabel); b.end();
                 this.breakStack.push([endLabel]);
+                this.breakAllocStack.push(null);
+                const owned = this.collectLoopAllocations({ kind: 'BeginEnd', statements: c.statements })
+                    .filter(allocation => allocation.isOwned);
+                this.breakOwnedStack.push(owned);
                 for (const s of c.statements) this.compileStmt(s);
+                this.emitOwnedCleanup(b, owned);
+                this.breakOwnedStack.pop();
+                this.breakAllocStack.pop();
                 this.breakStack.pop(); b.brTo(endLabel); b.end();
             }
             b.end(); return;
@@ -2322,6 +2685,10 @@ export class WasmCodeGen {
 
         case 'Break': {
             const st = this.breakStack[this.breakStack.length - 1];
+            const frame = this.breakAllocStack[this.breakAllocStack.length - 1];
+            const owned = this.breakOwnedStack[this.breakOwnedStack.length - 1];
+            if (frame) this.emitLoopAllocationCleanup(b, frame);
+            if (owned?.length) this.emitOwnedCleanup(b, owned);
             if (st && st.length) b.brTo(st[0]); return;
         }
         case 'Continue': {
@@ -2373,8 +2740,16 @@ export class WasmCodeGen {
                 const ci = this.classInfo.get(t)!;
                 const tmp = b.addLocal(`__dobj_${this.tmpCounter++}`, 'i32');
                 this.emitExpr(b, node.target); b.setLocal(tmp);
-                if (ci.dtor) { b.getLocal(tmp); b.callByName(ci.dtor); }
-                b.getLocal(tmp); b.callByName(this.allocator.free);
+                b.getLocal(tmp); b.i32Const(0); b.i32Ne();
+                b.if_('void');
+                    if (ci.dtor) { b.getLocal(tmp); b.callByName(ci.dtor); }
+                    b.getLocal(tmp); b.callByName(this.allocator.free);
+                b.end();
+                if (node.target.kind === 'Identifier' && node.target._isOwned) {
+                    const local = this.locals.get(node.target.name);
+                    if (!local) throw new Error(`WASM: variable owned '${node.target.name}' no encontrada`);
+                    b.i32Const(0); b.setLocal(local.index);
+                }
                 return;
             }
             this.emitExpr(b, node.target); b.callByName(this.allocator.free);
@@ -2495,6 +2870,14 @@ export class WasmCodeGen {
                         }
                     }
                 }
+                if (node._resolvedTopLevelFunction) {
+                    const info = this.topLevelFunctions.get(node._resolvedTopLevelFunction);
+                    const idx = info ? this.funcTableIndex.get(info.closureName) : undefined;
+                    if (info && idx !== undefined) {
+                        b.i32Const(this.getStaticClosureAddr(info.closureName, idx));
+                        return;
+                    }
+                }
 
                 if (this.curClass) {
                     const ci = this.classInfo.get(this.curClass)!;
@@ -2530,6 +2913,18 @@ export class WasmCodeGen {
                     }
                 }
                 throw new Error(`WASM: identificador desconocido '${node.name}'`);
+            }
+
+            case 'QualifiedName': {
+                const info = node._resolvedTopLevelFunction
+                    ? this.topLevelFunctions.get(node._resolvedTopLevelFunction)
+                    : undefined;
+                const idx = info ? this.funcTableIndex.get(info.closureName) : undefined;
+                if (info && idx !== undefined) {
+                    b.i32Const(this.getStaticClosureAddr(info.closureName, idx));
+                    return;
+                }
+                throw new Error(`WASM: nombre calificado no soportado '${node.parts.join('::')}'`);
             }
 
             case 'LambdaExpr': {
@@ -2818,6 +3213,14 @@ export class WasmCodeGen {
                 if (t.kind === 'Identifier') {
                     if (this.locals.has(t.name)) {
                         const l = this.locals.get(t.name)!;
+                        if (node.expr._ownedMoveSource) {
+                            this.emitExpr(b, node.expr);
+                            const source = this.locals.get(node.expr._ownedMoveSource);
+                            if (!source) throw new Error(`WASM: variable owned '${node.expr._ownedMoveSource}' no encontrada`);
+                            b.i32Const(0); b.setLocal(source.index);
+                            b.setLocal(l.index);
+                            return;
+                        }
                         this.emitExprCoerced(b, node.expr, l.type);
                         b.setLocal(l.index); return;
                     }
@@ -3114,6 +3517,16 @@ export class WasmCodeGen {
                     return;
                 }
 
+                if (node._resolvedTopLevelFunction) {
+                    const info = this.topLevelFunctions.get(node._resolvedTopLevelFunction);
+                    if (!info) throw new Error(`WASM: función top-level '${node._resolvedTopLevelFunction.name}' no registrada`);
+                    for (let i = 0; i < node.args.length; i++) {
+                        this.emitExprCoerced(b, node.args[i], info.paramTypes[i] || null);
+                    }
+                    b.callByName(info.wasmName);
+                    return;
+                }
+
                 const callee = node.callee;
 
                 if (callee.kind === 'Identifier') {
@@ -3138,10 +3551,10 @@ export class WasmCodeGen {
                 }
 
                 if (callee.kind === 'MemberAccess') {
-                    const sm = this.resolveStaticMember(callee, node._resolvedMethodSig);
+                    const sm = this.resolveStaticMember(callee, node._resolvedMethodSig, node._resolvedMethodClass);
                     if (sm && sm.kind === 'method') {
                         const m = sm.methodInfo!;
-                        b.i32Const(0);
+                        if (!m.isImport) b.i32Const(0);
                         for (let i = 0; i < node.args.length; i++) {
                             this.emitExprCoerced(b, node.args[i], m.paramTypes[i] || null);
                         }
