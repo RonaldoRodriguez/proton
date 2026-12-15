@@ -1,432 +1,141 @@
-## ProtonCompiler
-# Demo rápido:
-```shell
-  deno run --sloppy-imports --allow-write --allow-read=. src/main.ts demo.cyn -o demo.wasm
-```
-# Deno + Wasmtime:
-```shell
-  deno run --sloppy-imports --allow-write --allow-read=. src/main.ts generic.cyn -o generic.wasm
-  wasmtime run generic.wasm
-```
-# Mi recomendación:
-```shell
-  bun run src/main.ts demo.cyn
+# Proton
+
+Proton es un compilador en desarrollo para un lenguaje de sintaxis estilo C#, que genera WebAssembly. El compilador está en `src/` y las bibliotecas de apoyo escritas en el lenguaje están en `lib/`.
+
+## Compilar y ejecutar
+
+Requiere Bun, Node.js o Deno para ejecutar el compilador, y un runtime WASI como Wasmtime para ejecutar el módulo generado.
+
+```powershell
+bun run src/main.ts examples\top_level.cyn -o programa.wasm
+wasmtime run programa.wasm
 ```
 
-Para el caso de Deno, `--allow-read=.`, puede ser reemplazado por `deno run --sloppy-imports --allow-write --allow-read src/main.ts generic.cyn -o generic.wasm`
+Con Deno:
 
+```powershell
+deno run --sloppy-imports --allow-read=. --allow-write src/main.ts examples\top_level.cyn -o programa.wasm
+wasmtime run programa.wasm
+```
 
----
+Para programas que acceden al sistema de archivos, concede al runtime WASI acceso al directorio necesario, por ejemplo `wasmtime run --dir=. programa.wasm`.
 
-## Demos
+## Ejemplos
 
-### 1. Hola, mundo
+Los archivos ejecutables y sus módulos auxiliares están en `examples/`:
+
+| Ejemplo | Qué muestra |
+| --- | --- |
+| `top_level.cyn` y `top_level_library.cyn` | `include`, funciones top-level y valores de tipo función |
+| `visibility_demo.cyn`, `visibility_core.cyn` y `visibility_helpers.cyn` | `private` por defecto, `internal`, `public`, namespace compartido y `final class` |
+| `lifetime_demo.cyn` | Destructores y limpieza de objetos locales al iterar y salir de bucles |
+| `ownership_demo.cyn` | Propiedad local `owned`, transferencia, `delete` y liberación automática |
+| `wasm_export_demo.cyn` | Exportar una función con el atributo `[WasmExport("sum")]` |
+| `math_demo.cyn` | Intrínsecos matemáticos `Math.sqrt` y `Math.max` |
+
+Compila cualquiera de ellos con el comando anterior, cambiando la ruta de entrada. El ejemplo de exportación imprime `42` al ejecutarse; además, el módulo expone la función WASM `sum`.
+
+Ejemplo mínimo:
 
 ```csharp
-class Main {
-    static void main() {
-        System.println("Hola, mundo!");
-    }
+void main() {
+    System.println("Hola, mundo");
 }
 ```
 
-```
-Hola, mundo!
-```
+## Guía rápida del lenguaje
 
----
-
-### 2. Variables y operadores
+Proton usa tipos estáticos y una sintaxis familiar a C#. Los tipos primitivos disponibles incluyen `bool`, `char`, `int`, `int64`, `uint8`, `uint16`, `uint32`, `uint64`, `float`, `double`, `string` y `ptr`; `void` se usa para funciones sin valor de retorno. Las variables locales se declaran con el tipo antes del nombre y terminan en `;`:
 
 ```csharp
-class Main {
-    static void main() {
-        int a = 10;
-        int b = 3;
-        System.println(a + b);   // 13
-        System.println(a - b);   // 7
-        System.println(a * b);   // 30
-        System.println(a / b);   // 3
-        System.println(a % b);   // 1
-        System.println(a > b);   // true
-        System.println("Suma: " + (a + b));   // Suma: 13
-    }
-}
+int count = 3;
+string label = "items";
+bool enabled = true;
 ```
 
----
+Las expresiones admiten aritmética, comparaciones, operadores lógicos y asignaciones compuestas como `+=`. El flujo de control incluye `if`/`else`, `while`, `for`, `switch`, `break` y `continue`. Cada `case` de un `switch` termina implícitamente al acabar sus sentencias: no hay fall-through. No hay sintaxis `do-while`.
 
-### 3. Control de flujo
+Las funciones pueden declararse directamente en el archivo; no necesitan una clase contenedora. Se admiten parámetros tipados, retorno, recursión y valores de tipo función con la sintaxis `fn(int, int) -> int`:
 
 ```csharp
-class Main {
-    static void main() {
-        for (int i = 0; i < 5; i++) {
-            if (i % 2 == 0) {
-                System.println(i);   // 0, 2, 4
-            }
-        }
-        int j = 0;
-        while (j < 3) {
-            System.println("j = " + j);
-            j++;
-        }
-        int k = 0;
-        switch (k) {
-            case 0: System.println("cero"); break;
-            case 1: System.println("uno");  break;
-            default: System.println("otro"); break;
-        }
-    }
+int add(int a, int b) { return a + b; }
+
+void main() {
+    fn(int, int) -> int operation = add;
+    System.println(operation(20, 22));
 }
 ```
 
----
+También hay clases con campos, métodos, constructores, herencia (`class Child : Parent`), métodos `virtual`/`override`, clases `abstract` y `final`, interfaces, structs, enums y tipos genéricos (`Box<T>`). Los structs son tipos de valor y sus declaraciones contienen campos; las clases se crean en el heap con `new`. Los arrays son dinámicos (`new int[10]`) y exponen `.length`. `ptr`, `Unsafe.pointer.*` y `Unsafe.memory.*` permiten trabajar explícitamente con memoria lineal; úsalos solo cuando sea necesario.
 
-### 4. Funciones y recursión
+Para propiedad única del heap, una variable local puede declararse `owned Tipo nombre = new Tipo(...)`. Su valor se puede transferir a otra variable `owned` del mismo tipo (`owned Tipo b = a`), lo que invalida `a`; también puede liberarse explícitamente con `delete nombre` y luego reutilizarse mediante una nueva asignación `new`. Si sigue siendo propietaria al salir de su ámbito léxico (bloque, iteración o función), el compilador ejecuta el destructor y `free`. El análisis rechaza usos después de `delete` o de transferir la propiedad, copias a variables no `owned`, y escapes por argumentos, retornos o capturas de lambda. También rechaza extraer referencias desde campos o métodos de un objeto `owned` y no permite sombrear una variable `owned`. Las ramas que dejan un valor posiblemente inválido se consideran inseguras. `owned` actualmente solo admite clases concretas, locales; no admite campos, parámetros, retornos, arrays, structs ni referencias compartidas. No es todavía un borrow checker completo: un método podría publicar `this` indirectamente (por ejemplo, guardándolo en un global), y los punteros ordinarios siguen fuera del análisis; ambos casos requieren disciplina manual.
+
+La implementación está en desarrollo: las características presentes en la sintaxis no implican que cada combinación de tipos y construcciones esté libre de restricciones. Los ejemplos mantenidos en `examples/` son el punto de partida más fiable.
+
+## Archivos, módulos y namespaces
+
+`include "ruta.cyn";` carga otro archivo relativo al archivo que hace el include. Cada archivo se incorpora una sola vez; una dependencia circular produce un error con la ruta del ciclo. `import` también permite importar nombres explícitos desde un archivo.
+
+Un archivo puede comenzar con `namespace Nombre;`, que establece el namespace file-scoped para sus declaraciones. Si no lo declara, el compilador le asigna un namespace automático derivado del archivo y su ruta; al incluirlo, ese namespace se pone en scope automáticamente. Los bloques `namespace Nombre { ... }` declaran namespaces explícitos con alcance delimitado.
+
+Las funciones top-level son funciones reales del módulo, no métodos de una clase generada. Las funciones top-level y los tipos son privados por defecto. `private` limita el acceso al archivo, `internal` permite compartir entre archivos del mismo namespace explícito y `public` permite el acceso desde otros módulos. Los namespaces automáticos aíslan cada archivo, por lo que no comparten miembros `internal`.
+
+En clases, `protected` aplica a miembros accesibles desde la clase y sus subclases. `final class Nombre` (también se acepta `class Nombre final`) impide heredar de esa clase; no determina el punto de entrada.
+
+## Interoperabilidad WebAssembly
+
+Las funciones top-level y los métodos estáticos pueden declarar imports/exports WASM mediante atributos. `extern` declara una función importada sin cuerpo y requiere `[WasmImport("módulo", "nombre")]`; `[WasmExport]` marca una función implementada para exportarla.
+
+Ejemplo de exportación:
 
 ```csharp
-class Main {
-    static int factorial(int n) {
-        if (n <= 1) return 1;
-        return n * factorial(n - 1);
-    }
-    static void main() {
-        System.println(factorial(10));   // 3628800
-    }
+[WasmExport("sum")]
+public int add(int left, int right) {
+    return left + right;
 }
 ```
 
----
-
-### 5. Structs (value types)
+Ejemplo de importación:
 
 ```csharp
-struct Punto {
-    int x;
-    int y;
-}
+[WasmImport("host", "log_number")]
+extern void logNumber(int value);
 
-class Main {
-    static int distanciaCuadrada(Punto a, Punto b) {
-        int dx = a.x - b.x;
-        int dy = a.y - b.y;
-        return dx * dx + dy * dy;
-    }
-    static void main() {
-        Punto p = { x = 3, y = 4 };
-        Punto q = { x = 0, y = 0 };
-        System.println(p.x);                          // 3
-        System.println(distanciaCuadrada(p, q));      // 25
-
-        Punto copia = p;      // semántica de valor: copia, no alias
-        copia.x = 99;
-        System.println(p.x);                          // 3 (sin cambios)
-    }
+void main() {
+    logNumber(42);
 }
 ```
 
----
+El host debe registrar la función `host.log_number` con firma `(i32) -> ()` al instanciar el módulo.
 
-### 6. Clases, constructores y métodos
+Las firmas externas aceptan tipos escalares representables en WASM, `string` y `ptr`; `void` puede ser tipo de retorno, pero no de parámetro. El runtime del host debe proporcionar los imports requeridos por el módulo.
 
-```csharp
-class Persona {
-    string nombre;
-    int edad;
+El compilador también incorpora imports del ABI `wasi_snapshot_preview1` usados por las operaciones de consola, archivos y argumentos. `System.println`, `File.*`, `Unsafe.*` y algunas operaciones `Math.*` se implementan como intrínsecos del compilador/runtime; no son todos funciones ordinarias de la biblioteca Cyn.
 
-    Persona(string nombre, int edad) {
-        this.nombre = nombre;
-        this.edad = edad;
-    }
+## Biblioteca de apoyo
 
-    string saludar() {
-        return "Hola, soy " + this.nombre;
-    }
-}
+`lib/` contiene módulos Cyn con utilidades de strings/UTF-8, matemática y JSON. Estas fuentes están en evolución: no todas están integradas automáticamente ni todas sus APIs han sido verificadas con el compilador actual. Incluye la fuente explícitamente y comprueba el demo o caso de uso concreto antes de depender de una función.
 
-class Main {
-    static void main() {
-        Persona p = new Persona("Ada", 36);
-        System.println(p.saludar());   // Hola, soy Ada
-        System.println(p.edad);        // 36
-    }
-}
-```
+## Memoria y alcance actual
 
----
+- El compilador emite una memoria WebAssembly con 64 páginas iniciales (4 MiB) y un máximo de 256 páginas (16 MiB). La memoria WASM es lineal y direccionada por bytes; las direcciones se comparten entre el runtime, los objetos, los arrays y las regiones estáticas descritas abajo.
 
-### 7. Herencia y polimorfismo
+| Región | Direcciones | Tamaño / uso |
+| --- | --- | --- |
+| Arena de objetos locales | `0x010000`–`0x01FFFF` | 64 KiB por defecto; structs y objetos locales sin `new` |
+| Datos estáticos de enums | `0x020000`–`0x027FFF` | Hasta 32 KiB reservados para valores de enum |
+| Vtables | `0x028000`–`0x02FFFF` | 128 entradas de clase × 256 bytes |
+| Heap administrado | `0x030000`–`0x2FFFFF` | 2,949,120 bytes (2.8125 MiB) para asignaciones dinámicas; incluye metadatos de bloques |
+| Closures estáticos | `0x300000`–`0x31FFFF` | Hasta 128 KiB |
 
-```csharp
-class Animal {
-    string nombre;
-    public Animal(string n) { this.nombre = n; }
-    virtual string sonido() { return "..."; }
-    string presentar() {
-        return this.nombre + " dice " + this.sonido();
-    }
-}
+El heap tiene un asignador de bloques con alineación de 8 bytes, reutilización de bloques liberados y coalescencia de bloques vecinos. Sus límites son fijos y el runtime no usa `memory.grow` para ampliarlo. La tabla enum tiene un límite de 32 KiB; las vtables admiten hasta 128 clases según el layout actual. El área de closures estáticos también tiene límite.
 
-class Perro : Animal {
-    public Perro(string n) { super(n); }
-    override string sonido() { return "Guau"; }
-}
+Los structs y objetos locales no asignados con `new` usan un bump arena que empieza en `0x10000`. Al entrar en cada función se guarda el tope actual y se restaura al salir, por lo que asignaciones locales de llamadas anidadas se recuperan al retornar. También se restaura el tope al terminar cada iteración de `while` y `for`; antes del rewind se ejecutan los destructores de los objetos locales declarados en esa iteración. `continue` pasa por esta limpieza y `break` limpia el bucle que abandona, sin confundir el `break` de un `switch` anidado. Los structs locales inicializados también ocupan el arena. Al superar el límite se genera un trap WASM (`unreachable`), en vez de continuar escribiendo fuera de la región.
 
-class Gato : Animal {
-    public Gato(string n) { super(n); }
-    override string sonido() { return "Miau"; }
-}
+`--arena-limit=N` establece la **dirección final** del arena en decimal, no el número de bytes que se agregan. El valor predeterminado `131072` (`0x20000`) junto con el inicio `65536` (`0x10000`) da 65,536 bytes utilizables. Por ejemplo, `--arena-limit=196608` (`0x30000`) amplía la capacidad a 128 KiB, pero sobrepasa el inicio de la tabla enum y puede corromper enums, vtables y el heap. Mantén el límite en `0x20000` o menos si el programa usa esas regiones; el código advierte cuando el límite configurado es mayor.
 
-class Main {
-    static void main() {
-        Animal a = new Perro("Rex");
-        Animal b = new Gato("Michi");
-        System.println(a.presentar());   // Rex dice Guau
-        System.println(b.presentar());   // Michi dice Miau
-    }
-}
-```
+`new` para clases y arrays reserva en el heap, separado del arena local. `delete` libera objetos/arrays dinámicos compatibles; `Unsafe.memory.alloc/free` permite solicitar y liberar bloques directamente. No existe un garbage collector. Liberar dos veces, usar una dirección después de liberarla o pasar un puntero inválido a `Unsafe` puede corromper memoria o provocar un trap. Los objetos locales con destructor reciben limpieza al salir de la función y al finalizar cada iteración de bucle en que se declaran; esto no equivale a recolección automática del heap.
 
----
+Las características de clases, herencia, métodos virtuales, structs, enums, interfaces, arrays y genéricos están sujetas a las restricciones de la implementación actual.
 
-### 8. Enums
-
-```csharp
-enum Color { ROJO, VERDE, AZUL }
-
-class Main {
-    static void main() {
-        Color c = Color.VERDE;
-        switch (c) {
-            case Color.ROJO:  System.println("rojo");  break;
-            case Color.VERDE: System.println("verde"); break;
-            case Color.AZUL:  System.println("azul");  break;
-        }
-    }
-}
-```
-
----
-
-### 9. Arrays
-
-```csharp
-class Main {
-    static void main() {
-        int[] numeros = new int[5];
-        for (int i = 0; i < numeros.length; i++) {
-            numeros[i] = i * i;
-        }
-        int suma = 0;
-        for (int i = 0; i < numeros.length; i++) {
-            suma = suma + numeros[i];
-        }
-        System.println(suma);   // 30
-    }
-}
-```
-
----
-
-### 10. Punteros y memoria manual (Unsafe)
-
-```csharp
-class Main {
-    static void main() {
-        ptr bloque = Unsafe.memory.alloc(8);
-        Unsafe.pointer.write32(bloque, 42);
-        Unsafe.pointer.write32(Unsafe.pointer.offset(bloque, 4), 99);
-
-        System.println(Unsafe.pointer.read32(bloque));                          // 42
-        System.println(Unsafe.pointer.read32(Unsafe.pointer.offset(bloque, 4))); // 99
-
-        Unsafe.memory.free(bloque);
-    }
-}
-```
-
----
-
-### 11. Archivos y Math
-
-```csharp
-class Main {
-    static void main() {
-        File.writeAll("saludo.txt", "Hola desde Amulet");
-        string contenido = File.readAll("saludo.txt");
-        System.println(contenido);        // Hola desde Proton
-        System.println(Math.sqrt(16.0));  // 4
-        System.println(Math.max(3.0, 7.0)); // 7
-    }
-}
-```
-
-Para ejecutarlo con acceso a archivos: `wasmtime run --dir=.::readonly programa.wasm`
-
----
-
-### 12. ⚠️ El arena: cómo funciona y cuándo se agota
-
-Los structs y las clases declaradas sin `new` viven en un **arena** (bump allocator) **por función**. Se libera automáticamente al salir de la función.
-
-**✅ Esto funciona**: 100 000 iteraciones, sin agotar el arena.
-
-```csharp
-struct Punto { int x; int y; }
-
-class Main {
-    static int extraer(int n) {
-        Punto p = { x = n, y = 0 };   // arena de 'extraer'
-        return p.x;                    // se libera al retornar
-    }
-    static void main() {
-        int64 total = 0;
-        for (int i = 0; i < 100_000; i++) {
-            total = total + extraer(i);   // arena de 'extraer' se resetea
-        }
-        System.println(total);            // 4999950000
-    }
-}
-```
-
-**❌ Esto revienta**: el arena de `main` se acumula iteración a iteración.
-
-```csharp
-struct Punto { int x; int y; }
-
-class Main {
-    static void main() {
-        for (int i = 0; i < 100_000; i++) {
-            Punto p = { x = i, y = 0 };   // ¡arena de main, se acumula!
-        }
-        System.println("done");   // trap en ~8192 iteraciones
-    }
-}
-```
-
-Salida (esperada):
-
-```
-Error: wasm trap: wasm `unreachable` instruction executed
-```
-
-**Workaround**: subir el límite del arena con `--arena-limit`. El default es **64 KB**.
-
-```bash
-bun run proton/src/main.ts programa.cyn -o programa.wasm --arena-limit=1048576
-```
-
-> ⚠️ **Advertencia**: subir `--arena-limit` por encima de `ENUM_BASE` (0x20000) hace que el arena pise la **tabla de enums**, las **vtables** y el **heap**. Solo es seguro si el programa **no usa enums, ni métodos `virtual`, ni `new`**. El compilador te avisará con un warning. Soporte para layouts dinámicos está planificado.
-
-
-### 13. Interfaces
-
-```csharp
-interface IAnimal {
-    string sonido();
-}
-
-class Perro : IAnimal {
-    public Perro() {}
-    public override string sonido() { return "Guau"; }
-}
-
-class Gato : IAnimal {
-    public Gato() {}
-    public override string sonido() { return "Miau"; }
-}
-
-class Main {
-    static void presentar(IAnimal a) {
-        System.println(a.sonido());
-    }
-    static void main() {
-        IAnimal x = new Perro();
-        IAnimal y = new Gato();
-        presentar(x);
-        presentar(y);
-    }
-}
-```
-### 14. Otro demo de Interfaces
-
-```csharp
-interface IFigura {
-    double area();
-}
-
-class Circulo : IFigura {
-    double r;
-    public Circulo(double r) { this.r = r; }
-    public override double area() { return 3.14159 * this.r * this.r; }
-}
-
-class Cuadrado : IFigura {
-    double lado;
-    public Cuadrado(double lado) { this.lado = lado; }
-    public override double area() { return this.lado * this.lado; }
-}
-
-class Main {
-    static void main() {
-        IFigura c = new Circulo(2.0);
-        IFigura q = new Cuadrado(3.0);
-        System.println(c.area());   // 12.56636
-        System.println(q.area());   // 9
-    }
-}
-```
----
-
-## Estado del proyecto
-
-Protón es un lenguaje **en desarrollo activo**. El compilador funciona
-end-to-end para los casos documentados, pero la sintaxis y las APIs pueden
-cambiar sin previo aviso. **No usar en producción.** Reporta bugs con el
-código mínimo reproducible.
-
-## Limitaciones actuales
-
-- **Arena de 64 KB por defecto** para structs y clases declaradas sin `new`.
-  Se agota rápido si declaras structs dentro de loops. Ver demo 12.
-- **Heap de 2.8 MB** fijo. Sin `memory.grow` dinámico todavía.
-- **Sin garbage collector**. Las clases creadas con `new` deben liberarse
-  con `delete`. Los structs y stack-objects se liberan solos.
-- **Sin excepciones**. No hay `try`/`catch`/`throw`/`finally`.
-- **Sin `do-while`**, ni `switch` con fall-through (cada `case` debe
-  terminar en `break` o `return`).
-- **Structs sin métodos**, sin herencia, sin constructores. Solo campos.
-- **Genéricos limitados** (monomorfización básica).
-- **Arena se resetea por función**, no por scope de bloque. Una variable
-  declarada dentro de un `if` no libera su espacio hasta que retorna la
-  función.
-- **Interfaces**: soportan métodos abstractos y polimorfismo básico, pero
-  solo una interface por clase (no hay `implements` múltiple) y no
-  heredan entre sí. Los métodos implementados deben marcarse `public override`.
-
-## Qué se puede construir hoy
-
-- **Herramientas CLI**: conversores, calculadoras, procesadores de texto.
-- **Juegos de consola**: adivinanzas, tres en raya, blackjack, snake.
-- **Interpretadores de lenguajes pequeños** (toy languages, JSON parsers).
-- **Scripts de automatización de archivos** (con `--dir` en wasmtime).
-- **Demos educativos**: algoritmos, estructuras de datos, ejemplos de OOP.
-
-## Roadmap (orden de prioridad)
-
-1. Layout dinámico de memoria (mover heap/enums/vtables según `--arena-limit`).
-2. Heap con `memory.grow` (eliminar el techo de 2.8 MB).
-3. Structs con métodos y constructores.
-4. Excepciones (`try`/`catch`/`throw`).
-5. Pasar structs por referencia con `ref` explícito.
-6. `do-while` y `switch` con fall-through.
-7. Overflow guard para el string pool estático.
-
-## Cómo reportar bugs
-
-Incluye:
-- Código `.cyn` mínimo que reproduce el problema.
-- Comando exacto de compilación.
-- Salida de `wasmtime run`.
-- Versión de Proton (`git rev-parse HEAD`).
+Proton sigue en desarrollo y las APIs pueden cambiar. Para reportar un problema, incluye el `.cyn` mínimo que lo reproduce, el comando usado y la salida del compilador o del runtime.
