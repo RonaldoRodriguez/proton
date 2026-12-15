@@ -1,3 +1,5 @@
+namespace std;
+
 // lib/math.cyn — versión sin casts ni notación científica
 // Compila con Proton actual. Cubre: exp, tanh, sigmoid, relu,
 // softmax, argmax, sqrt, abs, min, max, clamp, sign, sin, cos, tan.
@@ -92,7 +94,9 @@ class FloatMath {
         if (x >  20.0f) return  1.0f;
         if (x < -20.0f) return -1.0f;
         float e2x = exp(2.0f * x);
-        return (e2x - 1.0f) / (e2x + 1.0f);
+        float numerator = e2x - 1.0f;
+        float denominator = e2x + 1.0f;
+        return numerator / denominator;
     }
 
     public static float sigmoid(float x) {
@@ -108,12 +112,16 @@ class FloatMath {
 
     public static float sinh(float x) {
         float ex = exp(x);
-        return (ex - 1.0f / ex) * 0.5f;
+        float inverse = 1.0f / ex;
+        float result = (ex - inverse) * 0.5f;
+        return result;
     }
 
     public static float cosh(float x) {
         float ex = exp(x);
-        return (ex + 1.0f / ex) * 0.5f;
+        float inverse = 1.0f / ex;
+        float result = (ex + inverse) * 0.5f;
+        return result;
     }
 
     // ───── Trigonometría ─────

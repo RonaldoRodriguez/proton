@@ -1,0 +1,7 @@
+namespace std;
+
+include "std/text.cyn";
+include "std/math.cyn";
+include "std/collections.cyn";
+include "math.cyn";
+include "json.cyn";

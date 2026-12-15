@@ -1,297 +1,409 @@
-// lib/json.cyn
-// Parser + writer JSON en Cyn puro.
+namespace json;
 
-namespace json {
+using std;
+using json;
 
-    class Value {
-        public static int KIND_NULL()   { return 0; }
-        public static int KIND_FALSE()  { return 1; }
-        public static int KIND_TRUE()   { return 2; }
-        public static int KIND_NUMBER() { return 3; }
-        public static int KIND_STRING() { return 4; }
-        public static int KIND_ARRAY()  { return 5; }
-        public static int KIND_OBJECT() { return 6; }
+public class Value {
+    public static int KIND_NULL() { return 0; }
+    public static int KIND_FALSE() { return 1; }
+    public static int KIND_TRUE() { return 2; }
+    public static int KIND_NUMBER() { return 3; }
+    public static int KIND_STRING() { return 4; }
+    public static int KIND_ARRAY() { return 5; }
+    public static int KIND_OBJECT() { return 6; }
 
-        public static int kindOf(ptr v) {
-            return Unsafe.pointer.read32(v);
-        }
-        public static string strOf(ptr v) {
-            return Unsafe.pointer.read32(Unsafe.pointer.offset(v, 4)) as string;
-        }
-        public static ptr itemsOf(ptr v) {
-            return Unsafe.pointer.read32(Unsafe.pointer.offset(v, 8));
-        }
-        public static ptr keysOf(ptr v) {
-            return Unsafe.pointer.read32(Unsafe.pointer.offset(v, 12));
-        }
-        public static int countOf(ptr v) {
-            return Unsafe.pointer.read32(Unsafe.pointer.offset(v, 16));
-        }
-
-        public static ptr alloc(int kind) {
-            ptr p = Unsafe.memory.alloc(20);
-            Unsafe.memory.set(p, 0, 20);
-            Unsafe.pointer.write32(p, kind);
-            return p;
-        }
-        public static void setStr(ptr v, string s) {
-            Unsafe.pointer.write32(Unsafe.pointer.offset(v, 4), s as int);
-        }
-        public static void setItems(ptr v, ptr p) {
-            Unsafe.pointer.write32(Unsafe.pointer.offset(v, 8), p);
-        }
-        public static void setKeys(ptr v, ptr p) {
-            Unsafe.pointer.write32(Unsafe.pointer.offset(v, 12), p);
-        }
-        public static void setCount(ptr v, int n) {
-            Unsafe.pointer.write32(Unsafe.pointer.offset(v, 16), n);
-        }
-
-        public static ptr getItem(ptr items, int i) {
-            return Unsafe.pointer.read32(Unsafe.pointer.offset(items, i * 4));
-        }
-        public static void setItem(ptr items, int i, ptr child) {
-            Unsafe.pointer.write32(Unsafe.pointer.offset(items, i * 4), child);
-        }
-        public static string keyAt(ptr keys, int i) {
-            return Unsafe.pointer.read32(Unsafe.pointer.offset(keys, i * 4)) as string;
-        }
-        public static void setKeyAt(ptr keys, int i, string s) {
-            Unsafe.pointer.write32(Unsafe.pointer.offset(keys, i * 4), s as int);
-        }
-
-        public static bool asBool(ptr v) {
-            return kindOf(v) == KIND_TRUE();
-        }
-        public static string asString(ptr v) {
-            return strOf(v);
-        }
-        public static double asNumber(ptr v) {
-            return StringUtil.parseDouble(strOf(v));
-        }
-        public static ptr at(ptr v, int i) {
-            return getItem(itemsOf(v), i);
-        }
-        public static ptr getKey(ptr v, string k) {
-            int n = countOf(v);
-            ptr keys = keysOf(v);
-            ptr items = itemsOf(v);
-            for (int i = 0; i < n; i = i + 1) {
-                if (keyAt(keys, i) == k) return getItem(items, i);
-            }
-            return 0;
-        }
+    public static ptr alloc(int kind) {
+        ptr value = Unsafe.memory.alloc(24);
+        Unsafe.memory.set(value, 0, 24);
+        Unsafe.pointer.write32(value, kind);
+        return value;
     }
-
-    class Parser {
-        string src;
-        int pos;
-        int len;
-
-        public Parser(string s) {
-            this.src = s;
-            this.pos = 0;
-            this.len = s.length;
-        }
-
-        public static ptr parse(string s) {
-            Parser p = new Parser(s);
-            return p.parseValue();
-        }
-
-        int peek() {
-            if (this.pos >= this.len) return -1;
-            return Unsafe.pointer.read8(Unsafe.pointer.offset(this.src, this.pos));
-        }
-
-        void skip() {
-            while (this.pos < this.len) {
-                int c = this.peek();
-                if (c == 32 || c == 9 || c == 10 || c == 13) this.pos = this.pos + 1;
-                else return;
-            }
-        }
-
-        public ptr parseValue() {
-            this.skip();
-            int c = this.peek();
-            if (c == -1) return 0;
-            if (c == 110) { this.pos = this.pos + 4; return 0; }
-            if (c == 116) { this.pos = this.pos + 4; return Value.alloc(Value.KIND_TRUE()); }
-            if (c == 102) { this.pos = this.pos + 5; return Value.alloc(Value.KIND_FALSE()); }
-            if (c == 34)  return this.parseStr();
-            if (c == 91)  return this.parseArr();
-            if (c == 123) return this.parseObj();
-            if (c == 45 || (c >= 48 && c <= 57)) return this.parseNum();
-            return 0;
-        }
-
-        ptr parseStr() {
-            this.pos = this.pos + 1;
-            int start = this.pos;
-            while (this.pos < this.len) {
-                int c = this.peek();
-                if (c == 34) break;
-                if (c == 92) this.pos = this.pos + 2;
-                else this.pos = this.pos + 1;
-            }
-            int end = this.pos;
-            this.pos = this.pos + 1;
-            ptr v = Value.alloc(Value.KIND_STRING());
-            Value.setStr(v, StringUtil.byteSubstring(this.src, start, end - start));
-            return v;
-        }
-
-        ptr parseNum() {
-            int start = this.pos;
-            if (this.peek() == 45) this.pos = this.pos + 1;
-            while (this.pos < this.len) {
-                int c = this.peek();
-                if ((c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69 || c == 43 || c == 45) this.pos = this.pos + 1;
-                else break;
-            }
-            ptr v = Value.alloc(Value.KIND_NUMBER());
-            Value.setStr(v, StringUtil.byteSubstring(this.src, start, this.pos - start));
-            return v;
-        }
-
-        ptr parseArr() {
-            this.pos = this.pos + 1;
-            ptr v = Value.alloc(Value.KIND_ARRAY());
-            Value.setItems(v, Unsafe.memory.alloc(4));
-            Value.setCount(v, 0);
-            this.skip();
-            if (this.peek() == 93) { this.pos = this.pos + 1; return v; }
-            while (true) {
-                ptr item = this.parseValue();
-                int n = Value.countOf(v);
-                ptr oldArr = Value.itemsOf(v);
-                ptr newArr = Unsafe.memory.alloc((n + 1) * 4);
-                for (int i = 0; i < n; i = i + 1) Value.setItem(newArr, i, Value.getItem(oldArr, i));
-                Value.setItem(newArr, n, item);
-                Value.setItems(v, newArr);
-                Value.setCount(v, n + 1);
-                this.skip();
-                if (this.peek() == 44) { this.pos = this.pos + 1; continue; }
-                break;
-            }
-            this.skip();
-            if (this.peek() == 93) this.pos = this.pos + 1;
-            return v;
-        }
-
-        ptr parseObj() {
-            this.pos = this.pos + 1;
-            ptr v = Value.alloc(Value.KIND_OBJECT());
-            Value.setItems(v, Unsafe.memory.alloc(4));
-            Value.setKeys(v, Unsafe.memory.alloc(4));
-            Value.setCount(v, 0);
-            this.skip();
-            if (this.peek() == 125) { this.pos = this.pos + 1; return v; }
-            while (true) {
-                this.skip();
-                ptr keyV = this.parseStr();
-                string key = Value.strOf(keyV);
-                this.skip();
-                if (this.peek() != 58) break;
-                this.pos = this.pos + 1;
-                ptr item = this.parseValue();
-                int n = Value.countOf(v);
-                ptr oldItems = Value.itemsOf(v);
-                ptr oldKeys = Value.keysOf(v);
-                ptr newItems = Unsafe.memory.alloc((n + 1) * 4);
-                ptr newKeys = Unsafe.memory.alloc((n + 1) * 4);
-                for (int i = 0; i < n; i = i + 1) {
-                    Value.setItem(newItems, i, Value.getItem(oldItems, i));
-                    Value.setKeyAt(newKeys, i, Value.keyAt(oldKeys, i));
-                }
-                Value.setItem(newItems, n, item);
-                Value.setKeyAt(newKeys, n, key);
-                Value.setItems(v, newItems);
-                Value.setKeys(v, newKeys);
-                Value.setCount(v, n + 1);
-                this.skip();
-                if (this.peek() == 44) { this.pos = this.pos + 1; continue; }
-                break;
-            }
-            this.skip();
-            if (this.peek() == 125) this.pos = this.pos + 1;
-            return v;
-        }
+    public static int kindOf(ptr value) { return Unsafe.pointer.read32(value); }
+    public static string strOf(ptr value) {
+        return Unsafe.pointer.read32(Unsafe.pointer.offset(value, 4)) as string;
     }
-
-    class Write {
-        public static string serialize(ptr v) {
-            if (v == 0) return "null";
-            int k = Value.kindOf(v);
-            if (k == Value.KIND_NULL())   return "null";
-            if (k == Value.KIND_FALSE())  return "false";
-            if (k == Value.KIND_TRUE())   return "true";
-            if (k == Value.KIND_NUMBER()) return Value.strOf(v);
-            if (k == Value.KIND_STRING()) return "\"" + Value.strOf(v) + "\"";
-            if (k == Value.KIND_ARRAY()) {
-                string r = "[";
-                int n = Value.countOf(v);
-                ptr items = Value.itemsOf(v);
-                for (int i = 0; i < n; i = i + 1) {
-                    if (i > 0) r = r + ",";
-                    r = r + Write.serialize(Value.getItem(items, i));
-                }
-                return r + "]";
-            }
-            string r2 = "{";
-            int n2 = Value.countOf(v);
-            ptr items2 = Value.itemsOf(v);
-            ptr keys2 = Value.keysOf(v);
-            for (int i = 0; i < n2; i = i + 1) {
-                if (i > 0) r2 = r2 + ",";
-                r2 = r2 + "\"" + Value.keyAt(keys2, i) + "\"" + ":" + Write.serialize(Value.getItem(items2, i));
-            }
-            return r2 + "}";
+    public static ptr itemsOf(ptr value) { return Unsafe.pointer.read32(Unsafe.pointer.offset(value, 8)); }
+    public static ptr keysOf(ptr value) { return Unsafe.pointer.read32(Unsafe.pointer.offset(value, 12)); }
+    public static int countOf(ptr value) { return Unsafe.pointer.read32(Unsafe.pointer.offset(value, 16)); }
+    public static int capacityOf(ptr value) { return Unsafe.pointer.read32(Unsafe.pointer.offset(value, 20)); }
+    public static void setStr(ptr value, string text) {
+        Unsafe.pointer.write32(Unsafe.pointer.offset(value, 4), text as int);
+    }
+    public static void setItems(ptr value, ptr items) {
+        Unsafe.pointer.write32(Unsafe.pointer.offset(value, 8), items);
+    }
+    public static void setKeys(ptr value, ptr keys) {
+        Unsafe.pointer.write32(Unsafe.pointer.offset(value, 12), keys);
+    }
+    public static void setCount(ptr value, int count) {
+        Unsafe.pointer.write32(Unsafe.pointer.offset(value, 16), count);
+    }
+    public static void setCapacity(ptr value, int capacity) {
+        Unsafe.pointer.write32(Unsafe.pointer.offset(value, 20), capacity);
+    }
+    public static ptr getItem(ptr items, int index) {
+        return Unsafe.pointer.read32(Unsafe.pointer.offset(items, index * 4));
+    }
+    public static void setItem(ptr items, int index, ptr child) {
+        Unsafe.pointer.write32(Unsafe.pointer.offset(items, index * 4), child);
+    }
+    public static string keyAt(ptr keys, int index) {
+        return Unsafe.pointer.read32(Unsafe.pointer.offset(keys, index * 4)) as string;
+    }
+    public static void setKeyAt(ptr keys, int index, string key) {
+        Unsafe.pointer.write32(Unsafe.pointer.offset(keys, index * 4), key as int);
+    }
+    public static bool asBool(ptr value) { return value != 0 && kindOf(value) == KIND_TRUE(); }
+    public static string asString(ptr value) {
+        if (value == 0 || kindOf(value) != KIND_STRING()) return "";
+        return strOf(value);
+    }
+    public static double asNumber(ptr value) {
+        if (value == 0 || kindOf(value) != KIND_NUMBER()) return 0.0;
+        string text = strOf(value);
+        double number = StringUtil.parseDouble(text);
+        int exponentAt = -1;
+        for (int i = 0; i < text.length; i = i + 1) {
+            int c = StringUtil.byteAt(text, i);
+            if (c == 101 || c == 69) { exponentAt = i; break; }
         }
-
-        public static string pretty(ptr v) {
-            return Write.prettyRec(v, 0);
-        }
-
-        static string prettyRec(ptr v, int indent) {
-            if (v == 0) return "null";
-            int k = Value.kindOf(v);
-            if (k == Value.KIND_NULL())   return "null";
-            if (k == Value.KIND_FALSE())  return "false";
-            if (k == Value.KIND_TRUE())   return "true";
-            if (k == Value.KIND_NUMBER()) return Value.strOf(v);
-            if (k == Value.KIND_STRING()) return "\"" + Value.strOf(v) + "\"";
-
-            string indentStr = "";
-            for (int i = 0; i < indent; i = i + 1) indentStr = indentStr + "  ";
-            string nextIndent = indentStr + "  ";
-
-            if (k == Value.KIND_ARRAY()) {
-                int n = Value.countOf(v);
-                if (n == 0) return "[]";
-                string r = "[\n";
-                ptr items = Value.itemsOf(v);
-                for (int i = 0; i < n; i = i + 1) {
-                    r = r + nextIndent + Write.prettyRec(Value.getItem(items, i), indent + 1);
-                    if (i < n - 1) r = r + ",";
-                    r = r + "\n";
-                }
-                return r + indentStr + "]";
+        if (exponentAt < 0) return number;
+        int i = exponentAt + 1;
+        int sign = 1;
+        if (StringUtil.byteAt(text, i) == 45) { sign = -1; i = i + 1; }
+        else if (StringUtil.byteAt(text, i) == 43) i = i + 1;
+        int exponent = 0;
+        while (i < text.length) {
+            if (exponent < 309) {
+                exponent = exponent * 10 + StringUtil.byteAt(text, i) - 48;
+                if (exponent > 309) exponent = 309;
             }
-            int n2 = Value.countOf(v);
-            if (n2 == 0) return "{}";
-            string r2 = "{\n";
-            ptr items2 = Value.itemsOf(v);
-            ptr keys2 = Value.keysOf(v);
-            for (int i = 0; i < n2; i = i + 1) {
-                r2 = r2 + nextIndent + "\"" + Value.keyAt(keys2, i) + "\": " + Write.prettyRec(Value.getItem(items2, i), indent + 1);
-                if (i < n2 - 1) r2 = r2 + ",";
-                r2 = r2 + "\n";
-            }
-            return r2 + indentStr + "}";
+            i = i + 1;
         }
+        if (sign < 0) exponent = -exponent;
+        if (number == 0.0) return 0.0;
+        if (exponent > 308) return number < 0.0 ? -1.0e308 : 1.0e308;
+        if (exponent < -308) return 0.0;
+        double factor = 1.0;
+        int steps = exponent;
+        if (steps < 0) steps = -steps;
+        for (int j = 0; j < steps; j = j + 1) factor = factor * 10.0;
+        if (exponent < 0) return number / factor;
+        return number * factor;
+    }
+    public static ptr at(ptr value, int index) {
+        if (value == 0 || kindOf(value) != KIND_ARRAY()) return 0;
+        if (index < 0 || index >= countOf(value)) return 0;
+        return getItem(itemsOf(value), index);
+    }
+    public static ptr getKey(ptr value, string key) {
+        if (value == 0 || kindOf(value) != KIND_OBJECT()) return 0;
+        int count = countOf(value);
+        ptr keys = keysOf(value);
+        ptr items = itemsOf(value);
+        for (int i = 0; i < count; i = i + 1) {
+            if (keyAt(keys, i) == key) return getItem(items, i);
+        }
+        return 0;
     }
 }
 
-using json;
+public class Parser {
+    string src;
+    int pos;
+    int len;
+    bool failed;
+
+    public Parser(string source) {
+        this.src = source;
+        this.pos = 0;
+        this.len = source.length;
+        this.failed = false;
+    }
+    public static ptr parse(string source) {
+        json::Parser parser = new json::Parser(source);
+        ptr value = parser.parseValue();
+        parser.skip();
+        if (parser.failed || parser.pos != parser.len) return 0;
+        return value;
+    }
+    int peek() {
+        if (this.pos >= this.len) return -1;
+        return StringUtil.byteAt(this.src, this.pos);
+    }
+    void skip() {
+        while (this.pos < this.len) {
+            int c = this.peek();
+            if (c == 32 || c == 9 || c == 10 || c == 13) this.pos = this.pos + 1;
+            else return;
+        }
+    }
+    bool consume(int expected) {
+        if (this.peek() != expected) return false;
+        this.pos = this.pos + 1;
+        return true;
+    }
+    bool consumeLiteral(string literal) {
+        if (this.pos + literal.length > this.len) return false;
+        for (int i = 0; i < literal.length; i = i + 1) {
+            if (StringUtil.byteAt(this.src, this.pos + i) != StringUtil.byteAt(literal, i)) return false;
+        }
+        this.pos = this.pos + literal.length;
+        return true;
+    }
+    int hexValue(int c) {
+        if (c >= 48 && c <= 57) return c - 48;
+        if (c >= 65 && c <= 70) return c - 55;
+        if (c >= 97 && c <= 102) return c - 87;
+        return -1;
+    }
+    int readHex4() {
+        int value = 0;
+        for (int i = 0; i < 4; i = i + 1) {
+            int digit = this.hexValue(this.peek());
+            if (digit < 0) { this.failed = true; return 0; }
+            value = value * 16 + digit;
+            this.pos = this.pos + 1;
+        }
+        return value;
+    }
+    public ptr parseValue() {
+        this.skip();
+        int c = this.peek();
+        if (c == 110) {
+            if (!this.consumeLiteral("null")) { this.failed = true; return 0; }
+            return Value.alloc(Value.KIND_NULL());
+        }
+        if (c == 116) {
+            if (!this.consumeLiteral("true")) { this.failed = true; return 0; }
+            return Value.alloc(Value.KIND_TRUE());
+        }
+        if (c == 102) {
+            if (!this.consumeLiteral("false")) { this.failed = true; return 0; }
+            return Value.alloc(Value.KIND_FALSE());
+        }
+        if (c == 34) return this.parseStr();
+        if (c == 91) return this.parseArr();
+        if (c == 123) return this.parseObj();
+        if (c == 45 || (c >= 48 && c <= 57)) return this.parseNum();
+        this.failed = true;
+        return 0;
+    }
+    ptr parseStr() {
+        if (!this.consume(34)) { this.failed = true; return 0; }
+        int contentStart = this.pos;
+        int scan = this.pos;
+        int rawLength = 0;
+        bool foundEnd = false;
+        while (scan < this.len) {
+            int raw = StringUtil.byteAt(this.src, scan);
+            if (raw == 34) {
+                rawLength = scan - contentStart;
+                foundEnd = true;
+                break;
+            }
+            if (raw < 32) { this.failed = true; return 0; }
+            if (raw == 92) scan = scan + 2;
+            else scan = scan + 1;
+        }
+        if (!foundEnd) { this.failed = true; return 0; }
+        ptr buffer = Unsafe.memory.alloc(4 + rawLength);
+        int used = 0;
+        bool closed = false;
+        while (this.pos < this.len) {
+            int c = this.peek();
+            this.pos = this.pos + 1;
+            if (c == 34) { closed = true; break; }
+            if (c < 32) { this.failed = true; return 0; }
+            if (c == 92) {
+                int escaped = this.peek();
+                this.pos = this.pos + 1;
+                if (escaped == 34 || escaped == 92 || escaped == 47) c = escaped;
+                else if (escaped == 98) c = 8;
+                else if (escaped == 102) c = 12;
+                else if (escaped == 110) c = 10;
+                else if (escaped == 114) c = 13;
+                else if (escaped == 116) c = 9;
+                else if (escaped == 117) {
+                    int codepoint = this.readHex4();
+                    if (this.failed) return 0;
+                    if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
+                        if (this.peek() != 92 || StringUtil.byteAt(this.src, this.pos + 1) != 117) {
+                            this.failed = true; return 0;
+                        }
+                        this.pos = this.pos + 2;
+                        int low = this.readHex4();
+                        if (this.failed || low < 0xDC00 || low > 0xDFFF) { this.failed = true; return 0; }
+                        codepoint = 0x10000 + (codepoint - 0xD800) * 1024 + (low - 0xDC00);
+                    } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) {
+                        this.failed = true; return 0;
+                    }
+                    used = used + UTF8.encodeAt(buffer, 4 + used, codepoint);
+                    continue;
+                } else { this.failed = true; return 0; }
+            }
+            Unsafe.pointer.write8(Unsafe.pointer.offset(buffer, 4 + used), c);
+            used = used + 1;
+        }
+        if (!closed) { this.failed = true; return 0; }
+        Unsafe.pointer.write32(buffer, used);
+        ptr value = Value.alloc(Value.KIND_STRING());
+        Value.setStr(value, Unsafe.pointer.offset(buffer, 4) as string);
+        return value;
+    }
+    ptr parseNum() {
+        int start = this.pos;
+        if (this.peek() == 45) this.pos = this.pos + 1;
+        if (this.peek() == 48) {
+            this.pos = this.pos + 1;
+            if (this.peek() >= 48 && this.peek() <= 57) { this.failed = true; return 0; }
+        } else {
+            if (this.peek() < 49 || this.peek() > 57) { this.failed = true; return 0; }
+            while (this.peek() >= 48 && this.peek() <= 57) this.pos = this.pos + 1;
+        }
+        if (this.peek() == 46) {
+            this.pos = this.pos + 1;
+            if (this.peek() < 48 || this.peek() > 57) { this.failed = true; return 0; }
+            while (this.peek() >= 48 && this.peek() <= 57) this.pos = this.pos + 1;
+        }
+        if (this.peek() == 101 || this.peek() == 69) {
+            this.pos = this.pos + 1;
+            if (this.peek() == 43 || this.peek() == 45) this.pos = this.pos + 1;
+            if (this.peek() < 48 || this.peek() > 57) { this.failed = true; return 0; }
+            while (this.peek() >= 48 && this.peek() <= 57) this.pos = this.pos + 1;
+        }
+        ptr value = Value.alloc(Value.KIND_NUMBER());
+        Value.setStr(value, StringUtil.byteSubstring(this.src, start, this.pos - start));
+        return value;
+    }
+    ptr parseArr() {
+        this.pos = this.pos + 1;
+        ptr value = Value.alloc(Value.KIND_ARRAY());
+        int capacity = 4;
+        ptr items = Unsafe.memory.alloc(capacity * 4);
+        Value.setItems(value, items);
+        Value.setCount(value, 0);
+        Value.setCapacity(value, capacity);
+        this.skip();
+        if (this.consume(93)) return value;
+        while (!this.failed) {
+            ptr item = this.parseValue();
+            if (this.failed || item == 0) return 0;
+            int count = Value.countOf(value);
+            if (count == Value.capacityOf(value)) {
+                int nextCapacity = count * 2;
+                ptr nextItems = Unsafe.memory.alloc(nextCapacity * 4);
+                for (int i = 0; i < count; i = i + 1) Value.setItem(nextItems, i, Value.getItem(items, i));
+                Unsafe.memory.free(items);
+                items = nextItems;
+                Value.setItems(value, items);
+                Value.setCapacity(value, nextCapacity);
+            }
+            Value.setItem(items, count, item);
+            Value.setCount(value, count + 1);
+            this.skip();
+            if (this.consume(93)) return value;
+            if (!this.consume(44)) { this.failed = true; return 0; }
+            this.skip();
+        }
+        return 0;
+    }
+    ptr parseObj() {
+        this.pos = this.pos + 1;
+        ptr value = Value.alloc(Value.KIND_OBJECT());
+        int capacity = 4;
+        ptr items = Unsafe.memory.alloc(capacity * 4);
+        ptr keys = Unsafe.memory.alloc(capacity * 4);
+        Value.setItems(value, items);
+        Value.setKeys(value, keys);
+        Value.setCount(value, 0);
+        Value.setCapacity(value, capacity);
+        this.skip();
+        if (this.consume(125)) return value;
+        while (!this.failed) {
+            if (this.peek() != 34) { this.failed = true; return 0; }
+            ptr keyValue = this.parseStr();
+            if (this.failed || keyValue == 0) return 0;
+            this.skip();
+            if (!this.consume(58)) { this.failed = true; return 0; }
+            ptr item = this.parseValue();
+            if (this.failed || item == 0) return 0;
+            int count = Value.countOf(value);
+            if (count == Value.capacityOf(value)) {
+                int nextCapacity = count * 2;
+                ptr nextItems = Unsafe.memory.alloc(nextCapacity * 4);
+                ptr nextKeys = Unsafe.memory.alloc(nextCapacity * 4);
+                for (int i = 0; i < count; i = i + 1) {
+                    Value.setItem(nextItems, i, Value.getItem(items, i));
+                    Value.setKeyAt(nextKeys, i, Value.keyAt(keys, i));
+                }
+                Unsafe.memory.free(items);
+                Unsafe.memory.free(keys);
+                items = nextItems;
+                keys = nextKeys;
+                Value.setItems(value, items);
+                Value.setKeys(value, keys);
+                Value.setCapacity(value, nextCapacity);
+            }
+            Value.setItem(items, count, item);
+            Value.setKeyAt(keys, count, Value.strOf(keyValue));
+            Value.setCount(value, count + 1);
+            this.skip();
+            if (this.consume(125)) return value;
+            if (!this.consume(44)) { this.failed = true; return 0; }
+            this.skip();
+        }
+        return 0;
+    }
+}
+
+public class Write {
+    public static string serialize(ptr value) {
+        if (value == 0) return "null";
+        int kind = Value.kindOf(value);
+        if (kind == Value.KIND_NULL()) return "null";
+        if (kind == Value.KIND_FALSE()) return "false";
+        if (kind == Value.KIND_TRUE()) return "true";
+        if (kind == Value.KIND_NUMBER()) return Value.strOf(value);
+        if (kind == Value.KIND_STRING()) return Write.quote(Value.strOf(value));
+        int count = Value.countOf(value);
+        ptr items = Value.itemsOf(value);
+        string result = "[";
+        if (kind == Value.KIND_ARRAY()) {
+            for (int i = 0; i < count; i = i + 1) {
+                if (i > 0) result = result + ",";
+                result = result + Write.serialize(Value.getItem(items, i));
+            }
+            return result + "]";
+        }
+        result = "{";
+        ptr keys = Value.keysOf(value);
+        for (int i = 0; i < count; i = i + 1) {
+            if (i > 0) result = result + ",";
+            result = result + Write.quote(Value.keyAt(keys, i)) + ":";
+            result = result + Write.serialize(Value.getItem(items, i));
+        }
+        return result + "}";
+    }
+    static string quote(string text) {
+        string result = "\"";
+        for (int i = 0; i < text.length; i = i + 1) {
+            int c = StringUtil.byteAt(text, i);
+            if (c == 34) result = result + "\\\"";
+            else if (c == 92) result = result + "\\\\";
+            else if (c == 8) result = result + "\\b";
+            else if (c == 9) result = result + "\\t";
+            else if (c == 10) result = result + "\\n";
+            else if (c == 12) result = result + "\\f";
+            else if (c == 13) result = result + "\\r";
+            else if (c < 32) {
+                string digits = "0123456789abcdef";
+                result = result + "\\u00";
+                result = result + StringUtil.byteSubstring(digits, c / 16, 1);
+                result = result + StringUtil.byteSubstring(digits, c - (c / 16) * 16, 1);
+            } else result = result + StringUtil.byteSubstring(text, i, 1);
+        }
+        return result + "\"";
+    }
+    public static string pretty(ptr value) { return Write.serialize(value); }
+}
