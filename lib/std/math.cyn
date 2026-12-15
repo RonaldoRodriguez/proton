@@ -1,0 +1,42 @@
+// Numeric helpers implemented in Cyn.
+namespace std;
+
+class MathExt {
+    public static double sign(double x) {
+        if (x > 0.0) return 1.0;
+        if (x < 0.0) return -1.0;
+        return 0.0;
+    }
+    public static double clamp(double x, double lo, double hi) {
+        return Math.max(lo, Math.min(hi, x));
+    }
+    public static double pow(double base, int exp) {
+        if (exp < 0) return 0.0;
+        double result = 1.0;
+        for (int i = 0; i < exp; i = i + 1) result = result * base;
+        return result;
+    }
+    public static int absInt(int x) { return x < 0 ? -x : x; }
+    public static int minInt(int a, int b) { return a < b ? a : b; }
+    public static int maxInt(int a, int b) { return a > b ? a : b; }
+    public static int clampInt(int x, int lo, int hi) {
+        return MathExt.maxInt(lo, MathExt.minInt(hi, x));
+    }
+    public static int fib(int n) {
+        if (n < 2) return n;
+        int a = 0;
+        int b = 1;
+        for (int i = 2; i <= n; i = i + 1) {
+            int next = a + b;
+            a = b;
+            b = next;
+        }
+        return b;
+    }
+    public static double powIntAsDouble(int base, int exp) {
+        double r = 1.0;
+        double b = base as double;
+        for (int i = 0; i < exp; i = i + 1) r = r * b;
+        return r;
+    }
+}
