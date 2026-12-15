@@ -1,0 +1,39 @@
+
+namespace Lifetime;
+
+class Tracked {
+    ~Tracked() {
+        System.println("dropped");
+    }
+}
+
+void main() {
+    int i = 0;
+    while (i < 5) {
+        Lifetime::Tracked item;
+        i++;
+        if (i == 2) continue;
+        if (i == 5) break;
+        System.println(i);
+    }
+
+    for (int j = 0; j < 2; j++) {
+        Lifetime::Tracked item;
+        if (j == 0) continue;
+    }
+
+    int outer = 0;
+    while (outer < 2) {
+        Lifetime::Tracked outerItem;
+        int inner = 0;
+        while (inner < 2) {
+            Lifetime::Tracked innerItem;
+            inner++;
+            switch (inner) {
+                case 1:
+                    break;
+            }
+        }
+        outer++;
+    }
+}
