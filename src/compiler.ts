@@ -1594,12 +1594,12 @@ addGlobal(
         // Purgar tipos huérfanos (Type Tree-Shaking)
         // ─────────────────────────────────────────────
         const usedTypeIndexes = new Set<number>();
-        
+
         // 1. Recolectar tipos de las funciones locales
         for (const fn of this.functions) {
             if (fn.typeIdx !== undefined) usedTypeIndexes.add(fn.typeIdx);
         }
-        
+
         // 2. Recolectar tipos de las importaciones externas (externals)
         for (const ext of this.externals) {
             if (ext.typeIdx !== undefined) usedTypeIndexes.add(ext.typeIdx);

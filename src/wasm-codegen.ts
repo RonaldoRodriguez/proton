@@ -65,7 +65,7 @@ interface StackAlloc { localIndex: number; type: string; isOwned?: boolean; }
 interface LoopAllocFrame { allocations: StackAlloc[]; arenaSaveIndex: number; }
 interface CaptureInfo { type: string; offset: number; size: number; align: number; }
 
-// 
+//
 export class WasmCodeGen {
     mod = new ModuleBuilder();
     classInfo = new Map<string, ClassInfo>();
@@ -102,7 +102,7 @@ export class WasmCodeGen {
         fsExists: string;
         fsWriteBytes: string;   // ← NUEVO
     };
-    getArgs!: string; 
+    getArgs!: string;
 
     curFn: FunctionIRBuilder | null = null;
     curClass: string | null = null;
@@ -1436,7 +1436,7 @@ export class WasmCodeGen {
         }
         throw new Error('WASM: no se encontró main');
     }
-// case 'System.wasi.println': case 'System.println': 
+// case 'System.wasi.println': case 'System.println':
     setupFn(b: FunctionIRBuilder, className: string | null, ret: RetWasm, retTypeName: string, retTypeNames: string[] = [retTypeName]) {
         this.curFn = b; this.curClass = className; this.curRetType = ret;
         this.curRetTypeName = retTypeName;
@@ -2278,7 +2278,7 @@ export class WasmCodeGen {
                 b.i32Const(0);
                 return true;
             }
-            
+
             case 'System.wasi.println': case 'System.println': {
                 for (let i = 0; i < args.length; i++) {
                     if (i > 0) { b.i32Const(WasmCodeGen.SPACE_OFFSET); b.i32Const(1); b.callByName(this.wasiWriteBuf); }
@@ -2375,27 +2375,30 @@ export class WasmCodeGen {
             }
             case 'File.writeBytes': {
                 if (args.length !== 3) throw new Error('File.writeBytes espera 3 argumentos: path, ptr, size');
+                const pathLoc = b.addLocal(`__wb_path_${this.tmpCounter++}`, 'i32');
+                const ptrLoc = b.addLocal(`__wb_ptr_${this.tmpCounter++}`, 'i32');
+                const sizeLoc = b.addLocal(`__wb_size_${this.tmpCounter++}`, 'i32');
                 const fdLoc = b.addLocal(`__wb_fd_${this.tmpCounter++}`, 'i32');
                 const resLoc = b.addLocal(`__wb_res_${this.tmpCounter++}`, 'i32');
                 const nLoc  = b.addLocal(`__wb_n_${this.tmpCounter++}`, 'i32');
-                this.emitExpr(b, args[0]);
-                b.i32Const(0);                        // O_TRUNC: crear/truncar
-                b.callByName(this.fileIO.fsOpenWrite);
-                b.setLocal(fdLoc);
-                b.getLocal(fdLoc); b.i32Const(0); b.i32LtS();
+                this.emitExpr(b, args[0]); b.setLocal(pathLoc);
+                this.emitExpr(b, args[1]); b.setLocal(ptrLoc);
+                this.emitExpr(b, args[2]); b.setLocal(sizeLoc);
+                b.getLocal(sizeLoc); b.i32Const(0); b.i32LtS();
                 b.if_('void');
                     b.i32Const(0); b.setLocal(resLoc);
                 b.else_();
-                    b.getLocal(fdLoc);
-                    this.emitExpr(b, args[1]);
-                    this.emitExpr(b, args[2]);
-                    b.callByName(this.fileIO.fsWriteBytes);
-                    b.setLocal(nLoc);
-                    b.getLocal(fdLoc); b.callByName('wasi_fd_close'); b.drop();
-                    b.getLocal(nLoc);
-                    this.emitExpr(b, args[2]);
-                    b.i32Eq();
-                    b.setLocal(resLoc);
+                    b.getLocal(pathLoc); b.i32Const(0); // O_TRUNC: crear/truncar
+                    b.callByName(this.fileIO.fsOpenWrite); b.setLocal(fdLoc);
+                    b.getLocal(fdLoc); b.i32Const(0); b.i32LtS();
+                    b.if_('void');
+                        b.i32Const(0); b.setLocal(resLoc);
+                    b.else_();
+                        b.getLocal(fdLoc); b.getLocal(ptrLoc); b.getLocal(sizeLoc);
+                        b.callByName(this.fileIO.fsWriteBytes); b.setLocal(nLoc);
+                        b.getLocal(fdLoc); b.callByName('wasi_fd_close'); b.drop();
+                        b.getLocal(nLoc); b.getLocal(sizeLoc); b.i32Eq(); b.setLocal(resLoc);
+                    b.end();
                 b.end();
                 b.getLocal(resLoc);
                 return true;
