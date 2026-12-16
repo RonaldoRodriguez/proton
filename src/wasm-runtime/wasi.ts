@@ -340,33 +340,33 @@ export function injectFileIO(
         const iovLoc = b.addLocal('iov', 'i32');
         const writtenLoc = b.addLocal('written', 'i32');
         const errLoc = b.addLocal('err', 'i32');
-        const resLoc = b.addLocal('res', 'i32');
+        const totalLoc = b.addLocal('total', 'i32');
+        const lengthLoc = b.addLocal('length', 'i32');
 
         b.i32Const(8); b.callByName(mallocName); b.setLocal(iovLoc);
         b.i32Const(4); b.callByName(mallocName); b.setLocal(writtenLoc);
+        b.getLocal(strLoc); b.i32Const(4); b.i32Sub(); b.i32Load(0, 2); b.setLocal(lengthLoc);
+        b.i32Const(0); b.setLocal(totalLoc);
 
-        b.getLocal(iovLoc); b.getLocal(strLoc); b.i32Store(0, 2);
-        b.getLocal(iovLoc);
-        b.getLocal(strLoc); b.i32Const(4); b.i32Sub(); b.i32Load(0, 2);
-        b.i32Store(4, 2);
-
-        b.getLocal(fdLoc);
-        b.getLocal(iovLoc);
-        b.i32Const(1);
-        b.getLocal(writtenLoc);
-        b.callByName(fdWriteAlias); b.setLocal(errLoc);
-
-        b.getLocal(errLoc);
-        b.if_('void');
-            b.i32Const(-1); b.setLocal(resLoc);
-        b.else_();
-            b.getLocal(writtenLoc); b.i32Load(0, 2); b.setLocal(resLoc);
+        b.block('void', 'fsws_end');
+        b.loop('void', 'fsws_loop');
+            b.getLocal(totalLoc); b.getLocal(lengthLoc); b.i32GeU(); b.brIfTo('fsws_end');
+            b.getLocal(iovLoc); b.getLocal(strLoc); b.getLocal(totalLoc); b.i32Add(); b.i32Store(0, 2);
+            b.getLocal(iovLoc); b.getLocal(lengthLoc); b.getLocal(totalLoc); b.i32Sub(); b.i32Store(4, 2);
+            b.getLocal(fdLoc); b.getLocal(iovLoc); b.i32Const(1); b.getLocal(writtenLoc);
+            b.callByName(fdWriteAlias); b.setLocal(errLoc);
+            b.getLocal(errLoc); b.i32Eqz(); b.i32Eqz(); b.brIfTo('fsws_end');
+            b.getLocal(writtenLoc); b.i32Load(0, 2); b.i32Eqz(); b.brIfTo('fsws_end');
+            b.getLocal(totalLoc); b.getLocal(writtenLoc); b.i32Load(0, 2); b.i32Add(); b.setLocal(totalLoc);
+            b.brTo('fsws_loop');
+        b.end();
         b.end();
 
         b.getLocal(iovLoc);     b.callByName(freeName);
         b.getLocal(writtenLoc); b.callByName(freeName);
 
-        b.getLocal(resLoc);
+        b.getLocal(totalLoc); b.getLocal(lengthLoc); b.i32Eq();
+        b.if_('i32'); b.getLocal(totalLoc); b.else_(); b.i32Const(-1); b.end();
     }, ['fd', 'str']);
 
     // __fs_exists(path: i32) -> i32 (1 o 0)
@@ -398,26 +398,37 @@ export function makeFsWriteBytes(mod: ModuleBuilder, wasiFdWrite: string): strin
         const fnName = '__fs_write_bytes';
         mod.addFunction(fnName, ['i32', 'i32', 'i32'], 'i32', (b) => {
             const fd = 0, ptr = 1, size = 2;
-            // iovec: [base:4][len:4] en IOV_SCRATCH
-            // nwritten: 4 bytes en NWRITTEN_SCRATCH
-            b.i32Const(512);  b.getLocal(ptr);  b.i32Store(0, 2);   // IOV_SCRATCH = 512
-            b.i32Const(512);  b.getLocal(size); b.i32Store(4, 2);
-            b.getLocal(fd);
-            b.i32Const(512);                       // iovs
-            b.i32Const(1);                         // iovs_len
-            b.i32Const(520);                       // NWRITTEN_SCRATCH = 520
-            b.callByName(wasiFdWrite);
-            b.drop();                              // errno
-            b.i32Const(520); b.i32Load(0, 2);      // return nwritten
+            const total = b.addLocal('total', 'i32');
+            const written = b.addLocal('written', 'i32');
+            const err = b.addLocal('err', 'i32');
+            b.i32Const(0); b.setLocal(total);
+            b.block('void', 'fswb_end');
+            b.getLocal(size); b.i32Const(0); b.i32LtS();
+            b.if_('void'); b.i32Const(-1); b.setLocal(total); b.brTo('fswb_end'); b.end();
+            b.loop('void', 'fswb_loop');
+                b.getLocal(total); b.getLocal(size); b.i32GeU(); b.brIfTo('fswb_end');
+                b.i32Const(512); b.getLocal(ptr); b.getLocal(total); b.i32Add(); b.i32Store(0, 2);
+                b.i32Const(512); b.getLocal(size); b.getLocal(total); b.i32Sub(); b.i32Store(4, 2);
+                b.getLocal(fd); b.i32Const(512); b.i32Const(1); b.i32Const(520);
+                b.callByName(wasiFdWrite); b.setLocal(err);
+                b.getLocal(err); b.i32Eqz(); b.i32Eqz(); b.brIfTo('fswb_end');
+                b.i32Const(520); b.i32Load(0, 2); b.setLocal(written);
+                b.getLocal(written); b.i32Eqz(); b.brIfTo('fswb_end');
+                b.getLocal(total); b.getLocal(written); b.i32Add(); b.setLocal(total);
+                b.brTo('fswb_loop');
+            b.end();
+            b.end();
+            b.getLocal(total);
         });
         return fnName;
     }
 
 
 // ─────────────────────────────────────────────────────────────
-//  __get_args() -> i32  (puntero a string[] en el heap)
+//  __get_args() -> i32  (argumentos del usuario, sin argv[0])
 //  Llama a wasi args_sizes_get + args_get y construye un array
-//  de strings. args[0] es el nombre del programa (como en C).
+//  de strings. El primer elemento WASI (nombre del módulo) se omite,
+//  siguiendo la convención de main(string[] args) de C#.
 //  Cada string es [len:4][bytes:N]; el array es [len:4][ptr:4*N].
 // ─────────────────────────────────────────────────────────────
 export function injectArgs(
@@ -433,6 +444,7 @@ export function injectArgs(
         const argcPtrLoc    = b.addLocal('argc_ptr', 'i32');
         const bufSizePtrLoc = b.addLocal('buf_size_ptr', 'i32');
         const argcLoc       = b.addLocal('argc', 'i32');
+        const userArgcLoc   = b.addLocal('user_argc', 'i32');
         const bufSizeLoc    = b.addLocal('buf_size', 'i32');
         const argvPtrLoc    = b.addLocal('argv_ptr', 'i32');
         const bufPtrLoc     = b.addLocal('buf_ptr', 'i32');
@@ -449,6 +461,9 @@ export function injectArgs(
         b.getLocal(argcPtrLoc); b.getLocal(bufSizePtrLoc); b.callByName(argsSizesGetAlias); b.drop();
         b.getLocal(argcPtrLoc); b.i32Load(0, 2); b.setLocal(argcLoc);
         b.getLocal(bufSizePtrLoc); b.i32Load(0, 2); b.setLocal(bufSizeLoc);
+        b.getLocal(argcLoc); b.i32Const(1); b.i32Sub(); b.setLocal(userArgcLoc);
+        b.getLocal(userArgcLoc); b.i32Const(0); b.i32LtS();
+        b.if_('void'); b.i32Const(0); b.setLocal(userArgcLoc); b.end();
 
         // ── 2. Allocate argv y buf ──
         b.getLocal(argcLoc); b.i32Const(4); b.i32Mul(); b.callByName(mallocName); b.setLocal(argvPtrLoc);
@@ -459,18 +474,19 @@ export function injectArgs(
 
         // ── 4. Construir array de strings ──
         //    [argc:4][str_ptr:4 * argc]
-        b.getLocal(argcLoc); b.i32Const(4); b.i32Mul(); b.i32Const(4); b.i32Add();
+        b.getLocal(userArgcLoc); b.i32Const(4); b.i32Mul(); b.i32Const(4); b.i32Add();
         b.callByName(mallocName); b.setLocal(resultLoc);
-        b.getLocal(resultLoc); b.getLocal(argcLoc); b.i32Store(0, 2);
+        b.getLocal(resultLoc); b.getLocal(userArgcLoc); b.i32Store(0, 2);
 
         // ── 5. Copiar cada arg a su propio [len:4][bytes:N] ──
         b.i32Const(0); b.setLocal(iLoc);
         b.block('void', 'args_loop_end');
         b.loop('void', 'args_loop');
-            b.getLocal(iLoc); b.getLocal(argcLoc); b.i32GeU(); b.brIfTo('args_loop_end');
+            b.getLocal(iLoc); b.getLocal(userArgcLoc); b.i32GeU(); b.brIfTo('args_loop_end');
 
             // argv[i]
-            b.getLocal(argvPtrLoc); b.getLocal(iLoc); b.i32Const(4); b.i32Mul(); b.i32Add();
+            b.getLocal(argvPtrLoc); b.getLocal(iLoc); b.i32Const(1); b.i32Add();
+            b.i32Const(4); b.i32Mul(); b.i32Add();
             b.i32Load(0, 2); b.setLocal(strPtrLoc);
 
             // Longitud (hasta \0)
