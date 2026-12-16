@@ -1,0 +1,19 @@
+void main() {
+    string path = "proton-file-io-demo.txt";
+    bool wrote = File.writeAll(path, "first");
+    bool appended = File.append(path, " second");
+    bool exists = File.exists(path);
+    string content = File.readAll(path);
+
+    System.println(wrote);
+    System.println(appended);
+    System.println(exists);
+    System.println(content);
+
+    ptr bytes = Unsafe.memory.alloc(3);
+    Unsafe.pointer.write8(bytes, 65);
+    Unsafe.pointer.write8(Unsafe.pointer.offset(bytes, 1), 66);
+    Unsafe.pointer.write8(Unsafe.pointer.offset(bytes, 2), 67);
+    System.println(File.writeBytes("proton-file-io-bytes.bin", bytes, 3));
+    System.println(File.readAll("proton-file-io-bytes.bin").length);
+}
