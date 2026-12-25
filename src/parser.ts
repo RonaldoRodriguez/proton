@@ -969,18 +969,11 @@ export class Parser {
         let expr = null;
         let exprs: any[] | null = null;
         if (!this.check('semicolon')) {
-            if (this.match('lparen', '(')) {
-                const first = this.parseExpression();
-                if (this.match('comma')) {
-                    exprs = [first];
-                    do { exprs.push(this.parseExpression()); } while (this.match('comma'));
-                    this.consume('rparen', ')', "Se esperaba ')' después de los resultados");
-                } else {
-                    this.consume('rparen', ')', 'Falta cerrar paréntesis');
-                    expr = first;
-                }
-            } else {
-                expr = this.parseExpression();
+            expr = this.parseExpression();
+            if (this.check('comma')) {
+                exprs = [expr];
+                expr = null;
+                while (this.match('comma')) exprs.push(this.parseExpression());
             }
         }
         this.consume('semicolon', undefined, "Se esperaba ';' después de return");

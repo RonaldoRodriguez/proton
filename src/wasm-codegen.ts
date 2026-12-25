@@ -100,7 +100,16 @@ export class WasmCodeGen {
         fsReadAll: string;
         fsWriteStr: string;
         fsExists: string;
-        fsWriteBytes: string;   // ← NUEVO
+        fsWriteBytes: string;
+        fsOpenBinary: string;
+        fsSeek: string;
+        fsReadBytes: string;
+        fsReadAt: string;
+        fsWriteAt: string;
+        fsSync: string;
+        fsClose: string;
+        fsSize: string;
+        fsRemove: string;
     };
     getArgs!: string;
 
@@ -178,6 +187,15 @@ export class WasmCodeGen {
         'File.append': 'bool',
         'File.exists': 'bool',
         'File.writeBytes': 'bool',
+        'File.open': 'int',
+        'File.seek': 'bool',
+        'File.readBytes': 'int',
+        'File.readAt': 'int',
+        'File.writeAt': 'int',
+        'File.sync': 'bool',
+        'File.close': 'bool',
+        'File.size': 'int',
+        'File.remove': 'bool',
     };
     private arenaLimit: number;
 // if (ci.isPolymorphic) {
@@ -191,6 +209,8 @@ export class WasmCodeGen {
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'fd_read', 'wasi_fd_read', ['i32', 'i32', 'i32', 'i32'], 'i32');
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'path_open', 'wasi_path_open',
             ['i32', 'i32', 'i32', 'i32', 'i32', 'i64', 'i64', 'i32', 'i32'], 'i32');
+        this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'path_unlink_file', 'wasi_path_unlink_file',
+            ['i32', 'i32', 'i32'], 'i32');
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'fd_close', 'wasi_fd_close', ['i32'], 'i32');
         this.mod.addFunctionImportAlias('wasi_snapshot_preview1', 'fd_seek', 'wasi_fd_seek',
             ['i32', 'i64', 'i32', 'i32'], 'i32');
@@ -243,8 +263,10 @@ export class WasmCodeGen {
             'wasi_path_open',
             'wasi_fd_close',
             'wasi_fd_seek',
+            'wasi_fd_sync',
+            'wasi_path_unlink_file',
         );
-        (this.fileIO as any).fsWriteBytes = makeFsWriteBytes(this.mod, 'wasi_fd_write');
+        this.fileIO.fsWriteBytes = makeFsWriteBytes(this.mod, 'wasi_fd_write');
         // this.parseIntFn = injectParseInt(
         this.enumNextAddress = WasmCodeGen.ENUM_BASE;
     }
@@ -332,6 +354,12 @@ export class WasmCodeGen {
 
     private resolveStaticMember(node: any, resolvedSig?: string | null, resolvedClass?: string | null): { ci: ClassInfo; kind: 'field' | 'method'; fieldInfo?: { globalName: string; type: string }; methodInfo?: MethodInfo } | null {
         if (!node || node.kind !== 'MemberAccess') return null;
+
+        const known = node._resolvedStaticField;
+        const knownCi = known ? this.classInfo.get(known.className) : null;
+        if (knownCi?.statics.has(known.fieldName)) {
+            return { ci: knownCi, kind: 'field', fieldInfo: knownCi.statics.get(known.fieldName) };
+        }
 
         if (node.object.kind === 'Identifier' && !this.locals.has(node.object.name)) {
             const clsName = resolvedClass || this.resolveClassNameForStatic(node.object.name);
@@ -2433,6 +2461,105 @@ export class WasmCodeGen {
                 b.callByName(this.fileIO.fsExists);
                 return true;
             }
+            case 'File.open': {
+                if (args.length !== 2) throw new Error('File.open espera path y modo');
+                this.emitExpr(b, args[0]);
+                this.emitExpr(b, args[1]);
+                b.callByName(this.fileIO.fsOpenBinary);
+                return true;
+            }
+            case 'File.seek': {
+                if (args.length !== 2) throw new Error('File.seek espera descriptor y offset');
+                const fdLoc = b.addLocal(`__fseek_fd_${this.tmpCounter++}`, 'i32');
+                const offsetLoc = b.addLocal(`__fseek_off_${this.tmpCounter++}`, 'i32');
+                this.emitExpr(b, args[0]); b.setLocal(fdLoc);
+                this.emitExpr(b, args[1]); b.setLocal(offsetLoc);
+                b.getLocal(offsetLoc); b.i32Const(0); b.i32LtS();
+                b.if_('i32');
+                    b.i32Const(0);
+                b.else_();
+                    b.getLocal(fdLoc); b.getLocal(offsetLoc);
+                    b.callByName(this.fileIO.fsSeek);
+                b.end();
+                return true;
+            }
+            case 'File.readBytes': {
+                if (args.length !== 3) throw new Error('File.readBytes espera descriptor, buffer y tamaño');
+                const fdLoc = b.addLocal(`__frb_fd_${this.tmpCounter++}`, 'i32');
+                const ptrLoc = b.addLocal(`__frb_ptr_${this.tmpCounter++}`, 'i32');
+                const sizeLoc = b.addLocal(`__frb_size_${this.tmpCounter++}`, 'i32');
+                this.emitExpr(b, args[0]); b.setLocal(fdLoc);
+                this.emitExpr(b, args[1]); b.setLocal(ptrLoc);
+                this.emitExpr(b, args[2]); b.setLocal(sizeLoc);
+                b.getLocal(sizeLoc); b.i32Const(0); b.i32LtS();
+                b.if_('i32');
+                    b.i32Const(-1);
+                b.else_();
+                    b.getLocal(fdLoc); b.getLocal(ptrLoc); b.getLocal(sizeLoc);
+                    b.callByName(this.fileIO.fsReadBytes);
+                b.end();
+                return true;
+            }
+            case 'File.writeAt': {
+                if (args.length !== 4) throw new Error('File.writeAt espera descriptor, offset, buffer y tamaño');
+                const fdLoc = b.addLocal(`__fwa_fd_${this.tmpCounter++}`, 'i32');
+                const offsetLoc = b.addLocal(`__fwa_off_${this.tmpCounter++}`, 'i32');
+                const ptrLoc = b.addLocal(`__fwa_ptr_${this.tmpCounter++}`, 'i32');
+                const sizeLoc = b.addLocal(`__fwa_size_${this.tmpCounter++}`, 'i32');
+                this.emitExpr(b, args[0]); b.setLocal(fdLoc);
+                this.emitExpr(b, args[1]); b.setLocal(offsetLoc);
+                this.emitExpr(b, args[2]); b.setLocal(ptrLoc);
+                this.emitExpr(b, args[3]); b.setLocal(sizeLoc);
+                b.getLocal(offsetLoc); b.i32Const(0); b.i32LtS();
+                b.getLocal(sizeLoc); b.i32Const(0); b.i32LtS(); b.i32Or();
+                b.if_('i32');
+                    b.i32Const(-1);
+                b.else_();
+                    b.getLocal(fdLoc); b.getLocal(offsetLoc); b.getLocal(ptrLoc); b.getLocal(sizeLoc);
+                    b.callByName(this.fileIO.fsWriteAt);
+                b.end();
+                return true;
+            }
+            case 'File.readAt': {
+                if (args.length !== 4) throw new Error('File.readAt espera descriptor, offset, buffer y tamaño');
+                const fdLoc = b.addLocal(`__fra_fd_${this.tmpCounter++}`, 'i32');
+                const offsetLoc = b.addLocal(`__fra_off_${this.tmpCounter++}`, 'i32');
+                const ptrLoc = b.addLocal(`__fra_ptr_${this.tmpCounter++}`, 'i32');
+                const sizeLoc = b.addLocal(`__fra_size_${this.tmpCounter++}`, 'i32');
+                this.emitExpr(b, args[0]); b.setLocal(fdLoc);
+                this.emitExpr(b, args[1]); b.setLocal(offsetLoc);
+                this.emitExpr(b, args[2]); b.setLocal(ptrLoc);
+                this.emitExpr(b, args[3]); b.setLocal(sizeLoc);
+                b.getLocal(offsetLoc); b.i32Const(0); b.i32LtS();
+                b.getLocal(sizeLoc); b.i32Const(0); b.i32LtS(); b.i32Or();
+                b.if_('i32');
+                    b.i32Const(-1);
+                b.else_();
+                    b.getLocal(fdLoc); b.getLocal(offsetLoc); b.getLocal(ptrLoc); b.getLocal(sizeLoc);
+                    b.callByName(this.fileIO.fsReadAt);
+                b.end();
+                return true;
+            }
+            case 'File.sync': {
+                if (args.length !== 1) throw new Error('File.sync espera descriptor');
+                this.emitExpr(b, args[0]); b.callByName(this.fileIO.fsSync);
+                return true;
+            }
+            case 'File.close': {
+                if (args.length !== 1) throw new Error('File.close espera descriptor');
+                this.emitExpr(b, args[0]); b.callByName(this.fileIO.fsClose);
+                return true;
+            }
+            case 'File.size': {
+                if (args.length !== 1) throw new Error('File.size espera descriptor');
+                this.emitExpr(b, args[0]); b.callByName(this.fileIO.fsSize);
+                return true;
+            }
+            case 'File.remove': {
+                if (args.length !== 1) throw new Error('File.remove espera ruta');
+                this.emitExpr(b, args[0]); b.callByName(this.fileIO.fsRemove);
+                return true;
+            }
 
             default: return false;
         }
@@ -3105,6 +3232,17 @@ export class WasmCodeGen {
                     this.emitExpr(b, node.left); this.emitExpr(b, node.right);
                     b.callByName(this.strEq);
                     if (op === '!=') b.i32Eqz();
+                    return;
+                }
+
+                // Cortocircuito: el operando derecho solo se evalúa si decide el resultado.
+                if (op === '&&' || op === '||') {
+                    this.emitExpr(b, node.left);
+                    b.if_('i32');
+                    if (op === '&&') this.emitExpr(b, node.right); else b.i32Const(1);
+                    b.else_();
+                    if (op === '&&') b.i32Const(0); else this.emitExpr(b, node.right);
+                    b.end();
                     return;
                 }
 

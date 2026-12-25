@@ -813,6 +813,15 @@ export class SemanticAnalyzer {
         fileScope.define('append',   method('bool',   ['string', 'string']));
         fileScope.define('exists',   method('bool',   ['string']));
         fileScope.define('writeBytes', method('bool', ['string', 'ptr', 'int']));
+        fileScope.define('open', method('int', ['string', 'int']));
+        fileScope.define('seek', method('bool', ['int', 'int']));
+        fileScope.define('readBytes', method('int', ['int', 'ptr', 'int']));
+        fileScope.define('readAt', method('int', ['int', 'int', 'ptr', 'int']));
+        fileScope.define('writeAt', method('int', ['int', 'int', 'ptr', 'int']));
+        fileScope.define('sync', method('bool', ['int']));
+        fileScope.define('close', method('bool', ['int']));
+        fileScope.define('size', method('int', ['int']));
+        fileScope.define('remove', method('bool', ['string']));
         this.globalScope.define('File', cls('File', fileScope));
     }
 
@@ -2836,6 +2845,10 @@ export class SemanticAnalyzer {
         if (!this.isAccessible(found.member, found.owner)) {
             this.pushError(`El miembro '${node.property}' de la clase '${found.owner.name}' es '${found.member.visibility || 'private'}' y no es accesible desde ${this.describeContext()}.`, node);
             return 'error';
+        }
+        // El codegen no resuelve nombres cortos de clases dentro de namespaces.
+        if (found.member.kind === 'FieldDecl' && found.member.isStatic) {
+            node._resolvedStaticField = { className: found.owner.name, fieldName: node.property };
         }
         const memberType = found.member.type || 'any';
         const owner = this.ownedLocalFromExpr(node.object);
