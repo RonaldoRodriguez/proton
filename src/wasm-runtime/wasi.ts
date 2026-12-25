@@ -165,18 +165,38 @@ export function injectFileIO(
     pathOpenAlias: string,
     fdCloseAlias: string,
     fdSeekAlias: string,
+    fdSyncAlias: string,
+    pathUnlinkAlias: string,
 ): {
     fsOpenRead: string;
     fsOpenWrite: string;
     fsReadAll: string;
     fsWriteStr: string;
     fsExists: string;
+    fsOpenBinary: string;
+    fsSeek: string;
+    fsReadBytes: string;
+    fsReadAt: string;
+    fsWriteAt: string;
+    fsSync: string;
+    fsClose: string;
+    fsSize: string;
+    fsRemove: string;
 } {
     const FS_OPEN_READ = '__fs_open_read';
     const FS_OPEN_WRITE = '__fs_open_write';
     const FS_READ_ALL = '__fs_read_all';
     const FS_WRITE_STR = '__fs_write_str';
     const FS_EXISTS = '__fs_exists';
+    const FS_OPEN_BINARY = '__fs_open_binary';
+    const FS_SEEK = '__fs_seek';
+    const FS_READ_BYTES = '__fs_read_bytes';
+    const FS_READ_AT = '__fs_read_at';
+    const FS_WRITE_AT = '__fs_write_at';
+    const FS_SYNC = '__fs_sync';
+    const FS_CLOSE = '__fs_close';
+    const FS_SIZE = '__fs_size';
+    const FS_REMOVE = '__fs_remove';
 
     // Rights WASI (bits válidos: 0..29)
     //   FD_READ      = 1 << 1 = 2
@@ -186,6 +206,7 @@ export function injectFileIO(
     // Para writeAll/append solo WRITE (APPEND flag maneja el seek-to-end).
     const RIGHTS_READ_BASE  = 6n;    // FD_READ | FD_SEEK
     const RIGHTS_WRITE_BASE = 64n;   // FD_WRITE
+    const RIGHTS_READ_WRITE = 86n;   // FD_READ | FD_SEEK | FD_WRITE | FD_SYNC
     const RIGHTS_INHERIT    = 0n;    // los archivos no heredan nada
 
     // __fs_open_read(path: i32) -> i32 (fd o -1)
@@ -266,6 +287,149 @@ export function injectFileIO(
         b.getLocal(fdOutLoc); b.callByName(freeName);
         b.getLocal(fdLoc);
     }, ['path', 'mode']);
+
+    // mode 0 = read existing, 1 = read/write (create if absent), 2 = truncate/create,
+    // mode 3 = create exclusively (fails if the path already exists).
+    mod.addFunction(FS_OPEN_BINARY, ['i32', 'i32'], 'i32', (b) => {
+        const pathLoc = 0, modeLoc = 1;
+        const fdOutLoc = b.addLocal('fdOut', 'i32');
+        const errLoc = b.addLocal('err', 'i32');
+        const fdLoc = b.addLocal('fd', 'i32');
+        const flagsLoc = b.addLocal('flags', 'i32');
+        b.i32Const(4); b.callByName(mallocName); b.setLocal(fdOutLoc);
+        b.i32Const(0);
+        b.getLocal(modeLoc); b.i32Const(0); b.i32Ne();
+        b.if_('i32'); b.i32Const(1); b.else_(); b.i32Const(0); b.end();
+        b.i32Add();
+        b.getLocal(modeLoc); b.i32Const(2); b.i32Eq();
+        b.if_('i32'); b.i32Const(8); b.else_(); b.i32Const(0); b.end();
+        b.i32Add();
+        b.getLocal(modeLoc); b.i32Const(3); b.i32Eq();
+        b.if_('i32'); b.i32Const(4); b.else_(); b.i32Const(0); b.end();
+        b.i32Add(); b.setLocal(flagsLoc);
+        b.getLocal(modeLoc); b.i32Const(3); b.i32GtU();
+        b.if_('void');
+            b.getLocal(fdOutLoc); b.callByName(freeName);
+            b.i32Const(-1); b.return_();
+        b.end();
+        b.i32Const(3); b.i32Const(0);
+        b.getLocal(pathLoc);
+        b.getLocal(pathLoc); b.i32Const(4); b.i32Sub(); b.i32Load(0, 2);
+        b.getLocal(flagsLoc);
+        b.getLocal(modeLoc); b.i32Eqz();
+        b.if_('i64'); b.i64Const(RIGHTS_READ_BASE); b.else_(); b.i64Const(RIGHTS_READ_WRITE); b.end();
+        b.i64Const(RIGHTS_INHERIT);
+        b.i32Const(0); b.getLocal(fdOutLoc);
+        b.callByName(pathOpenAlias); b.setLocal(errLoc);
+        b.getLocal(errLoc);
+        b.if_('void'); b.i32Const(-1); b.setLocal(fdLoc);
+        b.else_(); b.getLocal(fdOutLoc); b.i32Load(0, 2); b.setLocal(fdLoc); b.end();
+        b.getLocal(fdOutLoc); b.callByName(freeName);
+        b.getLocal(fdLoc);
+    }, ['path', 'mode']);
+
+    mod.addFunction(FS_SEEK, ['i32', 'i32'], 'i32', (b) => {
+        const fdLoc = 0, offsetLoc = 1;
+        const resultLoc = b.addLocal('seekResult', 'i32');
+        b.i32Const(8); b.callByName(mallocName); b.setLocal(resultLoc);
+        b.getLocal(fdLoc); b.getLocal(offsetLoc); b.i64ExtendI32U(); b.i32Const(0);
+        b.getLocal(resultLoc); b.callByName(fdSeekAlias);
+        b.if_('i32'); b.i32Const(0);
+        b.else_(); b.i32Const(1); b.end();
+        b.getLocal(resultLoc); b.callByName(freeName);
+    }, ['fd', 'offset']);
+
+    mod.addFunction(FS_READ_BYTES, ['i32', 'i32', 'i32'], 'i32', (b) => {
+        const fdLoc = 0, ptrLoc = 1, sizeLoc = 2;
+        const iovLoc = b.addLocal('iov', 'i32');
+        const readLoc = b.addLocal('readCount', 'i32');
+        const totalLoc = b.addLocal('total', 'i32');
+        const errLoc = b.addLocal('err', 'i32');
+        b.i32Const(8); b.callByName(mallocName); b.setLocal(iovLoc);
+        b.i32Const(4); b.callByName(mallocName); b.setLocal(readLoc);
+        b.i32Const(0); b.setLocal(totalLoc);
+        b.i32Const(0); b.setLocal(errLoc);
+        b.block('void', 'fsrb_end');
+        b.loop('void', 'fsrb_loop');
+            b.getLocal(totalLoc); b.getLocal(sizeLoc); b.i32GeU(); b.brIfTo('fsrb_end');
+            b.getLocal(iovLoc); b.getLocal(ptrLoc); b.getLocal(totalLoc); b.i32Add(); b.i32Store(0, 2);
+            b.getLocal(iovLoc); b.getLocal(sizeLoc); b.getLocal(totalLoc); b.i32Sub(); b.i32Store(4, 2);
+            b.getLocal(fdLoc); b.getLocal(iovLoc); b.i32Const(1); b.getLocal(readLoc);
+            b.callByName(fdReadAlias); b.setLocal(errLoc);
+            b.getLocal(errLoc); b.i32Eqz(); b.i32Eqz(); b.brIfTo('fsrb_end');
+            b.getLocal(readLoc); b.i32Load(0, 2); b.i32Eqz(); b.brIfTo('fsrb_end');
+            b.getLocal(totalLoc); b.getLocal(readLoc); b.i32Load(0, 2); b.i32Add(); b.setLocal(totalLoc);
+            b.brTo('fsrb_loop');
+        b.end(); b.end();
+        b.getLocal(iovLoc); b.callByName(freeName);
+        b.getLocal(readLoc); b.callByName(freeName);
+        b.getLocal(errLoc); b.i32Eqz();
+        b.if_('i32'); b.getLocal(totalLoc); b.else_(); b.i32Const(-1); b.end();
+    }, ['fd', 'ptr', 'size']);
+
+    mod.addFunction(FS_READ_AT, ['i32', 'i32', 'i32', 'i32'], 'i32', (b) => {
+        b.getLocal(0); b.getLocal(1); b.callByName(FS_SEEK); b.i32Eqz();
+        b.if_('void'); b.i32Const(-1); b.return_(); b.end();
+        b.getLocal(0); b.getLocal(2); b.getLocal(3); b.callByName(FS_READ_BYTES);
+    }, ['fd', 'offset', 'ptr', 'size']);
+
+    mod.addFunction(FS_WRITE_AT, ['i32', 'i32', 'i32', 'i32'], 'i32', (b) => {
+        const fdLoc = 0, offsetLoc = 1, ptrLoc = 2, sizeLoc = 3;
+        const iovLoc = b.addLocal('iov', 'i32');
+        const writtenLoc = b.addLocal('written', 'i32');
+        const totalLoc = b.addLocal('total', 'i32');
+        const errLoc = b.addLocal('err', 'i32');
+        b.getLocal(fdLoc); b.getLocal(offsetLoc); b.callByName(FS_SEEK); b.i32Eqz();
+        b.if_('void'); b.i32Const(-1); b.return_(); b.end();
+        b.i32Const(8); b.callByName(mallocName); b.setLocal(iovLoc);
+        b.i32Const(4); b.callByName(mallocName); b.setLocal(writtenLoc);
+        b.i32Const(0); b.setLocal(totalLoc);
+        b.block('void', 'fwat_end');
+        b.loop('void', 'fwat_loop');
+            b.getLocal(totalLoc); b.getLocal(sizeLoc); b.i32GeU(); b.brIfTo('fwat_end');
+            b.getLocal(iovLoc); b.getLocal(ptrLoc); b.getLocal(totalLoc); b.i32Add(); b.i32Store(0, 2);
+            b.getLocal(iovLoc); b.getLocal(sizeLoc); b.getLocal(totalLoc); b.i32Sub(); b.i32Store(4, 2);
+            b.getLocal(fdLoc); b.getLocal(iovLoc); b.i32Const(1); b.getLocal(writtenLoc);
+            b.callByName(fdWriteAlias); b.setLocal(errLoc);
+            b.getLocal(errLoc); b.i32Eqz(); b.i32Eqz(); b.brIfTo('fwat_end');
+            b.getLocal(writtenLoc); b.i32Load(0, 2); b.i32Eqz(); b.brIfTo('fwat_end');
+            b.getLocal(totalLoc); b.getLocal(writtenLoc); b.i32Load(0, 2); b.i32Add(); b.setLocal(totalLoc);
+            b.brTo('fwat_loop');
+        b.end(); b.end();
+        b.getLocal(iovLoc); b.callByName(freeName);
+        b.getLocal(writtenLoc); b.callByName(freeName);
+        b.getLocal(totalLoc);
+    }, ['fd', 'offset', 'ptr', 'size']);
+
+    mod.addFunction(FS_SYNC, ['i32'], 'i32', (b) => {
+        b.getLocal(0); b.callByName(fdSyncAlias); b.i32Eqz();
+    }, ['fd']);
+
+    mod.addFunction(FS_CLOSE, ['i32'], 'i32', (b) => {
+        b.getLocal(0); b.callByName(fdCloseAlias); b.i32Eqz();
+    }, ['fd']);
+
+    mod.addFunction(FS_SIZE, ['i32'], 'i32', (b) => {
+        const fdLoc = 0;
+        const resultLoc = b.addLocal('sizeResult', 'i32');
+        const errLoc = b.addLocal('seekError', 'i32');
+        b.i32Const(8); b.callByName(mallocName); b.setLocal(resultLoc);
+        b.getLocal(fdLoc); b.i64Const(0n); b.i32Const(2); b.getLocal(resultLoc);
+        b.callByName(fdSeekAlias); b.setLocal(errLoc);
+        b.getLocal(errLoc);
+        b.if_('i32'); b.i32Const(-1);
+        b.else_(); b.getLocal(resultLoc); b.i32Load(0, 2); b.end();
+        b.getLocal(resultLoc); b.callByName(freeName);
+    }, ['fd']);
+
+    mod.addFunction(FS_REMOVE, ['i32'], 'i32', (b) => {
+        const pathLoc = 0;
+        b.i32Const(3);
+        b.getLocal(pathLoc);
+        b.getLocal(pathLoc); b.i32Const(4); b.i32Sub(); b.i32Load(0, 2);
+        b.callByName(pathUnlinkAlias);
+        b.i32Eqz();
+    }, ['path']);
 
     // __fs_read_all(fd: i32) -> i32 (string ptr)
     mod.addFunction(FS_READ_ALL, ['i32'], 'i32', (b) => {
@@ -391,6 +555,15 @@ export function injectFileIO(
         fsReadAll: FS_READ_ALL,
         fsWriteStr: FS_WRITE_STR,
         fsExists: FS_EXISTS,
+        fsOpenBinary: FS_OPEN_BINARY,
+        fsSeek: FS_SEEK,
+        fsReadBytes: FS_READ_BYTES,
+        fsReadAt: FS_READ_AT,
+        fsWriteAt: FS_WRITE_AT,
+        fsSync: FS_SYNC,
+        fsClose: FS_CLOSE,
+        fsSize: FS_SIZE,
+        fsRemove: FS_REMOVE,
     };
 }
 
